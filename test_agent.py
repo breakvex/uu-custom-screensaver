@@ -4,7 +4,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import agent
-from storage import read_bitmap, read_json, save_bitmap, write_json
+from playback import Playback, SHIFT_PERIOD_MS, image_rect
+from storage import clean_config, read_bitmap, read_json, save_bitmap, write_json
 
 
 class GuardTests(unittest.TestCase):
@@ -68,6 +69,61 @@ class GuardTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "校验失败"):
             read_bitmap(self.root, self.asset)
         self.move.assert_not_called()
+
+    def test_coverage_can_be_limited_to_selected_monitors(self):
+        write_json(self.config, {"asset": self.asset, "monitors": {"display2": {"covered": False}}})
+        self.guard.tick()
+        self.overlay.assert_called_once_with(self.monitors[0].rect)
+        self.assertEqual(read_json(self.guard.status_path)["detail"], "已覆盖 1 / 2 块屏幕")
+
+    def test_excluding_all_monitors_leaves_original_alone(self):
+        write_json(self.config, {"asset": self.asset,
+                                 "monitors": {monitor.name: {"covered": False} for monitor in self.monitors}})
+        self.guard.tick()
+        self.move.assert_not_called()
+        self.overlay.assert_not_called()
+        self.assertEqual(read_json(self.guard.status_path)["state"], "paused")
+
+    def test_bad_future_frame_prevents_moving_original(self):
+        write_json(self.config, {"source": "gif", "frames": [[self.asset, 70], ["f" * 64, 100]]})
+        with self.assertRaises(FileNotFoundError):
+            self.guard.tick()
+        self.move.assert_not_called()
+
+    def test_animation_failure_after_activation_restores_original(self):
+        later = save_bitmap(self.root, 1, 1, b"\x22\x00\x00\xff")
+        write_json(self.config, {"source": "gif", "frames": [[self.asset, 70], [later, 100]]})
+        self.guard.tick()
+        (self.root / "bitmaps" / f"{later}.bin").unlink()
+        with self.assertRaises(FileNotFoundError) as error:
+            self.guard.animate(self.guard.play_started_ms + 70)
+        self.guard.fail(str(error.exception))
+        self.assertEqual(self.position, (0, 0))
+        self.assertEqual(read_json(self.guard.status_path)["state"], "error")
+
+
+class PlaybackTests(unittest.TestCase):
+    def test_gif_delays_and_slideshow_interval(self):
+        assets = "a" * 64, "b" * 64
+        entry = clean_config({"source": "gif", "frames": [[assets[0], 70], [assets[1], 130]]})
+        gif = Playback.from_settings(entry)
+        self.assertEqual(gif.sample(69), (assets[0], (0, 0), 1))
+        self.assertEqual(gif.sample(70), (assets[1], (0, 0), 130))
+        self.assertEqual(gif.sample(200), (assets[0], (0, 0), 70))
+        slides = Playback.from_settings({**entry, "source": "slideshow", "interval": 3})
+        self.assertEqual(slides.sample(2999)[0], assets[0])
+        self.assertEqual(slides.sample(3000)[0], assets[1])
+
+    def test_oled_shift_keeps_fill_modes_covering_the_screen(self):
+        playback = Playback.from_settings(clean_config({"asset": "a" * 64, "shift": True}))
+        offset = playback.sample(SHIFT_PERIOD_MS)[1]
+        self.assertEqual(offset, (2, 0))
+        for fit in ("cover", "stretch"):
+            x, y, width, height = image_rect(1920, 1080, 1080, 1920, fit, True, offset)
+            self.assertLessEqual(x, 0)
+            self.assertLessEqual(y, 0)
+            self.assertGreaterEqual(x + width, 1080)
+            self.assertGreaterEqual(y + height, 1920)
 
 
 if __name__ == "__main__":

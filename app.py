@@ -13,7 +13,9 @@ import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from storage import (APP_ID, MAX_EDGE, MAX_PIXELS, SHARED_DIR, clean_config, monitor_settings,
+from playback import Playback, image_rect
+from storage import (APP_ID, CONFIG_LIMIT, CONTENT_DEFAULTS, MAX_EDGE, MAX_FRAMES, MAX_PIXELS,
+                     MAX_SEQUENCE_PIXELS, SHARED_DIR, clean_config, monitor_settings,
                      read_bitmap, read_json, save_bitmap, write_json)
 
 # Dispatch background modes before importing Qt.
@@ -36,7 +38,7 @@ except Exception:  # noqa: BLE001
     except Exception:  # noqa: BLE001
         pass
 
-from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -54,6 +56,8 @@ from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QComboBox,
+    QCheckBox,
+    QSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -68,7 +72,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "UU 自定义屏保"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 _data_override = os.environ.get("UU_SCREENSAVER_DATA_DIR")
 CONFIG_DIR = (
@@ -87,6 +91,7 @@ $task = '__TASK__'
 $folder = Join-Path $env:ProgramFiles 'UU自定义屏保'
 $runtime = Join-Path $folder 'runtime'
 $protocol = Join-Path $runtime 'version-2'
+$release = Join-Path $runtime 'version-3'
 $stop = Join-Path $runtime 'stop.request'
 $exe = Join-Path $folder 'UU自定义屏保.exe'
 $src = '__EXE__'
@@ -117,7 +122,7 @@ try {
         if ($existing) { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
         Remove-Item -LiteralPath $exe -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $stop -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $protocol -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $protocol, $release -ErrorAction SilentlyContinue
         Write-Host '守护组件已卸载。'
         exit 0
     }
@@ -129,7 +134,7 @@ try {
             catch { if ($i -eq 5) { throw }; Start-Sleep -Milliseconds 500 }
         }
     }
-    New-Item -ItemType File -Path $protocol -Force | Out-Null
+    New-Item -ItemType File -Path $protocol, $release -Force | Out-Null
     Remove-Item -LiteralPath $stop -ErrorAction SilentlyContinue
     $action = New-ScheduledTaskAction -Execute $exe -Argument '--launcher'
     $trigger = New-ScheduledTaskTrigger -AtStartup
@@ -145,7 +150,8 @@ try {
 }
 """
 
-IMAGE_FILTER = "图片 (*.jpg *.jpeg *.png *.webp *.bmp)"
+IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")
+IMAGE_FILTER = "图片 (" + " ".join("*" + suffix for suffix in IMAGE_SUFFIXES) + ")"
 
 
 # ---------------------------------------------------------------- Win32 API
@@ -252,21 +258,32 @@ def exclude_from_capture(hwnd: int) -> bool:
     return bool(user32.SetWindowDisplayAffinity(wt.HWND(hwnd), WDA_MONITOR))
 
 
-def normalize_image(path):
-    reader = QImageReader(path)
+def open_image(path):
+    reader = QImageReader(str(path))
     reader.setAutoTransform(True)
     dimensions = reader.size()
-    if not dimensions.isValid():
-        raise ValueError("无法读取图片尺寸，请换一张图片")
+    if not dimensions.isValid() or min(dimensions.width(), dimensions.height()) <= 0:
+        raise ValueError(f"无法读取图片：{Path(path).name}")
+    if dimensions.width() * dimensions.height() > 100_000_000:
+        raise ValueError(f"图片尺寸超出支持范围：{Path(path).name}")
+    return reader, dimensions
+
+
+def read_frame(reader, dimensions, max_pixels):
     width, height = dimensions.width(), dimensions.height()
-    if width <= 0 or height <= 0 or width * height > 100_000_000:
-        raise ValueError("图片尺寸超出支持范围")
-    scale = min(1, MAX_EDGE / max(width, height), (MAX_PIXELS / (width * height)) ** 0.5)
-    if scale < 1:
-        reader.setScaledSize(QSize(max(1, int(width * scale)), max(1, int(height * scale))))
+    scale = min(1, MAX_EDGE / max(width, height), (max_pixels / (width * height)) ** 0.5)
+    scaled = QSize(max(1, int(width * scale)), max(1, int(height * scale)))
+    if scaled != dimensions:
+        reader.setScaledSize(scaled)
     image = reader.read()
     if image.isNull():
-        raise ValueError("无法解码这张图片")
+        raise ValueError("无法解码图片帧")
+    if max(image.width(), image.height()) > MAX_EDGE or image.width() * image.height() > max_pixels:
+        image = image.scaled(scaled, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    return image
+
+
+def cache_image(image):
     opaque = QImage(image.size(), QImage.Format_RGB32)
     if opaque.isNull():
         raise ValueError("无法分配图片缓存")
@@ -274,6 +291,33 @@ def normalize_image(path):
     with QPainter(opaque) as painter:
         painter.drawImage(0, 0, image)
     return save_bitmap(CONFIG_DIR, opaque.width(), opaque.height(), bytes(opaque.constBits()))
+
+
+def import_images(paths):
+    if len(paths) > MAX_FRAMES:
+        raise ValueError(f"最多选择 {MAX_FRAMES} 张图片")
+    if len(paths) > 1:
+        frames = []
+        for path in sorted(paths, key=lambda path: (Path(path).name.casefold(), str(path).casefold())):
+            reader, dimensions = open_image(path)
+            frame = read_frame(reader, dimensions, min(MAX_PIXELS, MAX_SEQUENCE_PIXELS // len(paths)))
+            frames.append([cache_image(frame), 5000])
+        return {"source": "slideshow", "frames": frames, "asset": frames[0][0],
+                "image": f"{len(frames)} 张图片"}
+    reader, dimensions = open_image(paths[0])
+    name = Path(paths[0]).name
+    count = reader.imageCount() if reader.format() == b"gif" else 1
+    if count > MAX_FRAMES:
+        raise ValueError(f"GIF 最多支持 {MAX_FRAMES} 帧")
+    if count <= 1:
+        asset = cache_image(read_frame(reader, dimensions, MAX_PIXELS))
+        return {"source": "still", "frames": [], "asset": asset, "image": name}
+    frames = []
+    for _ in range(count):
+        image = read_frame(reader, dimensions, MAX_SEQUENCE_PIXELS // count)
+        delay = reader.nextImageDelay()
+        frames.append([cache_image(image), min(600_000, max(40, delay or 100))])
+    return {"source": "gif", "frames": frames, "asset": frames[0][0], "image": name}
 
 
 def cached_pixmap(asset):
@@ -314,11 +358,11 @@ def load_config():
     try:
         legacy = LEGACY_DIR / "config.json"
         source = legacy if not _data_override and not CONFIG_PATH.exists() and legacy.exists() else CONFIG_PATH
-        cfg = clean_config(read_json(source))
+        cfg = clean_config(read_json(source, limit=CONFIG_LIMIT))
         if cfg["image"] and not cfg["asset"]:
             try:
-                cfg["asset"] = normalize_image(cfg["image"])
-                write_json(CONFIG_PATH, cfg)
+                cfg.update(import_images([cfg["image"]]))
+                write_json(CONFIG_PATH, cfg, limit=CONFIG_LIMIT)
             except (OSError, ValueError) as exc:
                 log.warning("旧图片需要重新选择：%s", exc)
         return cfg
@@ -372,7 +416,7 @@ def auto_start_enabled() -> bool:
 
 # ---------------------------------------------------------------- 覆盖窗口
 class OverlayWindow(QWidget):
-    def __init__(self, pixmap: QPixmap, fit: str):
+    def __init__(self, pixmap: QPixmap, playback: Playback):
         super().__init__(
             None,
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool,
@@ -383,9 +427,8 @@ class OverlayWindow(QWidget):
         self.setFocusPolicy(Qt.NoFocus)
         self.setCursor(Qt.BlankCursor)
         self._pixmap = pixmap
-        self._fit = fit
-        self._scaled: QPixmap | None = None
-        self._scaled_key = None
+        self.playback = playback
+        self.frame_key = (playback.assets[0], (0, 0))
         self._affinity_ok: bool | None = None
         self._click_cb = None
 
@@ -410,43 +453,29 @@ class OverlayWindow(QWidget):
         raise_topmost(hwnd)
         self.raise_()
 
-    def _scaled_for(self, target: QSize) -> QPixmap:
-        dpr = self.devicePixelRatioF()
-        phys = QSize(
-            max(1, int(target.width() * dpr)), max(1, int(target.height() * dpr))
-        )
-        key = (phys.width(), phys.height(), self._fit, self._pixmap.cacheKey())
-        if self._scaled is None or self._scaled_key != key:
-            if self._fit == "stretch":
-                self._scaled = self._pixmap.scaled(
-                    phys, Qt.IgnoreAspectRatio, Qt.SmoothTransformation
-                )
-            elif self._fit == "contain":
-                self._scaled = self._pixmap.scaled(
-                    phys, Qt.KeepAspectRatio, Qt.SmoothTransformation
-                )
-            else:
-                self._scaled = self._pixmap.scaled(
-                    phys, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
-                )
-            self._scaled.setDevicePixelRatio(dpr)
-            self._scaled_key = key
-        return self._scaled
+    def advance(self, elapsed_ms):
+        asset, offset, delay = self.playback.sample(elapsed_ms)
+        if (asset, offset) != self.frame_key:
+            if asset != self.frame_key[0]:
+                pixmap = cached_pixmap(asset)
+                if pixmap.isNull():
+                    raise ValueError("无法读取预览帧")
+                self._pixmap = pixmap
+            self.frame_key = asset, offset
+            self.update()
+        return delay
 
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        painter.fillRect(self.rect(), QColor("#000000"))
-        if self._pixmap.isNull():
-            painter.end()
-            return
-        scaled = self._scaled_for(self.size())
-        logical_w = scaled.width() / scaled.devicePixelRatio()
-        logical_h = scaled.height() / scaled.devicePixelRatio()
-        x = int((self.width() - logical_w) / 2)
-        y = int((self.height() - logical_h) / 2)
-        painter.drawPixmap(x, y, scaled)
-        painter.end()
+    def paintEvent(self, _event) -> None:
+        dpr = self.devicePixelRatioF()
+        x, y, width, height = image_rect(
+            self._pixmap.width(), self._pixmap.height(), round(self.width() * dpr),
+            round(self.height() * dpr), self.playback.fit, self.playback.shift, self.frame_key[1],
+        )
+        with QPainter(self) as painter:
+            painter.fillRect(self.rect(), QColor("black"))
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            painter.drawPixmap(QRectF(x / dpr, y / dpr, width / dpr, height / dpr),
+                               self._pixmap, QRectF(self._pixmap.rect()))
 
 
 # ---------------------------------------------------------------- 监控器
@@ -459,6 +488,10 @@ class OverlayManager(QObject):
         self.target = ""
         self.clickable = False
         self.on_click = None
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setTimerType(Qt.PreciseTimer)
+        self.timer.timeout.connect(self.advance)
         app = QGuiApplication.instance()
         app.screenAdded.connect(self.refresh)
         app.screenRemoved.connect(self.refresh)
@@ -473,6 +506,7 @@ class OverlayManager(QObject):
         self.refresh()
 
     def refresh(self, _screen=None):
+        self.timer.stop()
         for window in self.windows:
             window.close()
             window.deleteLater()
@@ -489,22 +523,41 @@ class OverlayManager(QObject):
             monitor = by_position.get((origin.x(), origin.y()), "")
             if self.target and self.target != monitor:
                 continue
-            asset, fit = monitor_settings(self.cfg, monitor)
+            entry = monitor_settings(self.cfg, monitor)
+            playback = Playback.from_settings(entry)
+            if not entry["covered"] or not playback.assets:
+                continue
+            asset = playback.assets[0]
             if asset not in pixmaps:
                 pixmaps[asset] = cached_pixmap(asset)
             if pixmaps[asset].isNull():
                 continue
-            window = OverlayWindow(pixmaps[asset], fit)
+            window = OverlayWindow(pixmaps[asset], playback)
             window.set_click_handler(self.on_click if self.clickable else None)
             window.set_clickable(self.clickable)
             window.show_on_screen(screen)
             self.windows.append(window)
+        self.started_ms = time.monotonic_ns() // 1_000_000
+        self.advance()
+
+    def advance(self):
+        elapsed_ms = time.monotonic_ns() // 1_000_000 - self.started_ms
+        try:
+            delays = [delay for window in self.windows if (delay := window.advance(elapsed_ms)) is not None]
+        except ValueError:
+            if self.clickable and self.on_click:
+                self.on_click()
+            else:
+                self.hide_all()
+            return
+        if delays:
+            self.timer.start(min(delays))
 
 
 # ---------------------------------------------------------------- 界面组件
 class ImageDropArea(QFrame):
     clicked = Signal()
-    fileDropped = Signal(str)
+    filesDropped = Signal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -540,23 +593,18 @@ class ImageDropArea(QFrame):
         self.update()
         super().leaveEvent(event)
 
-    def dragEnterEvent(self, event) -> None:  # noqa: N802
-        if event.mimeData().hasUrls():
-            for url in event.mimeData().urls():
-                if url.toLocalFile().lower().endswith(
-                    (".jpg", ".jpeg", ".png", ".webp", ".bmp")
-                ):
-                    event.acceptProposedAction()
-                    return
-        event.ignore()
+    def dragEnterEvent(self, event) -> None:
+        if any(url.toLocalFile().lower().endswith(IMAGE_SUFFIXES) for url in event.mimeData().urls()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
-    def dropEvent(self, event) -> None:  # noqa: N802
-        for url in event.mimeData().urls():
-            path = url.toLocalFile()
-            if path:
-                self.fileDropped.emit(path)
-                event.acceptProposedAction()
-                return
+    def dropEvent(self, event) -> None:
+        paths = [url.toLocalFile() for url in event.mimeData().urls()
+                 if url.toLocalFile().lower().endswith(IMAGE_SUFFIXES)]
+        if paths:
+            self.filesDropped.emit(paths)
+            event.acceptProposedAction()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -776,11 +824,14 @@ class MainWindow(QWidget):
         left_layout.addLayout(selector_row)
         self.drop_area = ImageDropArea()
         self.drop_area.clicked.connect(self.choose_image)
-        self.drop_area.fileDropped.connect(self.set_image)
+        self.drop_area.filesDropped.connect(self.set_images)
         left_layout.addWidget(self.drop_area)
         self.image_hint = QLabel("建议使用 1920×1080 以上的横图，显示效果最佳")
         self.image_hint.setObjectName("Hint")
         left_layout.addWidget(self.image_hint)
+        self.cover_box = QCheckBox("屏保开启时覆盖此屏")
+        self.cover_box.toggled.connect(lambda covered: self._set_selection(covered=covered))
+        left_layout.addWidget(self.cover_box)
         body.addWidget(left, 3)
 
         right_box = QVBoxLayout()
@@ -812,6 +863,23 @@ class MainWindow(QWidget):
             seg_row.addWidget(btn)
             btn.clicked.connect(lambda _c=False, k=key: self.set_fit(k))
         fit_layout.addLayout(seg_row)
+        self.shift_box = QCheckBox("OLED 像素位移")
+        self.shift_box.setToolTip("每分钟把画面移动约 2 个物理像素")
+        self.shift_box.toggled.connect(lambda shift: self._set_selection(shift=shift))
+        fit_layout.addWidget(self.shift_box)
+        self.interval_row = QWidget()
+        interval_layout = QHBoxLayout(self.interval_row)
+        interval_layout.setContentsMargins(0, 0, 0, 0)
+        interval_label = QLabel("幻灯片间隔")
+        self.slide_interval = QSpinBox()
+        self.slide_interval.setRange(1, 300)
+        self.slide_interval.setSuffix(" 秒")
+        self.slide_interval.setKeyboardTracking(False)
+        self.slide_interval.valueChanged.connect(lambda interval: self._set_selection(interval=interval))
+        interval_label.setBuddy(self.slide_interval)
+        interval_layout.addWidget(interval_label, 1)
+        interval_layout.addWidget(self.slide_interval)
+        fit_layout.addWidget(self.interval_row)
         right_box.addWidget(fit_card)
 
         switch_card = SectionCard()
@@ -876,7 +944,7 @@ class MainWindow(QWidget):
         self.preview_btn.setObjectName("Secondary")
         self.preview_btn.setCursor(Qt.PointingHandCursor)
         self.preview_btn.clicked.connect(self.preview)
-        self.pick_btn = QPushButton("选择图片")
+        self.pick_btn = QPushButton("选择图片 / GIF")
         self.pick_btn.setObjectName("Primary")
         self.pick_btn.setCursor(Qt.PointingHandCursor)
         self.pick_btn.clicked.connect(self.choose_image)
@@ -947,15 +1015,32 @@ class MainWindow(QWidget):
         monitor = self.monitor_selector.currentData() or ""
         override = self.cfg["monitors"].get(monitor)
         entry = override or self.cfg
-        asset, fit = monitor_settings(self.cfg, monitor)
-        self.drop_area.set_image(cached_pixmap(asset), entry["image"])
-        self.fit_buttons[fit].setChecked(True)
+        self.drop_area.set_image(cached_pixmap(entry["asset"]), entry["image"])
+        self.fit_buttons[entry["fit"]].setChecked(True)
         self.reset_monitor_btn.setEnabled(bool(override))
-        self.image_hint.setText("此显示器使用默认图片" if monitor and not override else "可以将图片拖到这里")
+        self.cover_box.setVisible(bool(monitor))
+        for widget, setter, value in (
+            (self.cover_box, self.cover_box.setChecked, entry["covered"]),
+            (self.shift_box, self.shift_box.setChecked, entry["shift"]),
+            (self.slide_interval, self.slide_interval.setValue, entry["interval"]),
+        ):
+            widget.blockSignals(True)
+            setter(value)
+            widget.blockSignals(False)
+        self.interval_row.setVisible(entry["source"] == "slideshow")
+        if not entry["covered"]:
+            hint = "其他屏幕替换时，现场可以看到此屏桌面"
+        elif entry["source"] == "gif":
+            hint = f"GIF · {len(entry['frames'])} 帧"
+        elif entry["source"] == "slideshow":
+            hint = f"幻灯片 · {len(entry['frames'])} 张"
+        else:
+            hint = "可以拖入 GIF，或同时选择多张图片"
+        self.image_hint.setText(hint)
 
     def _update_config(self, config):
         try:
-            write_json(CONFIG_PATH, config)
+            write_json(CONFIG_PATH, config, limit=CONFIG_LIMIT)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, APP_NAME, f"设置保存失败：{exc}")
             return False
@@ -965,7 +1050,7 @@ class MainWindow(QWidget):
     def _set_selection(self, **changes):
         cfg = clean_config(self.cfg)
         monitor = self.monitor_selector.currentData() or ""
-        entry = {key: (cfg["monitors"].get(monitor) or cfg)[key] for key in ("image", "asset", "fit")}
+        entry = {key: monitor_settings(cfg, monitor)[key] for key in CONTENT_DEFAULTS}
         entry.update(changes)
         if monitor:
             cfg["monitors"][monitor] = entry
@@ -984,9 +1069,9 @@ class MainWindow(QWidget):
         self._apply_visibility()
 
     def choose_image(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择屏保图片", str(Path.home()), IMAGE_FILTER)
-        if path:
-            self.set_image(path)
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择图片、GIF 或幻灯片", str(Path.home()), IMAGE_FILTER)
+        if paths:
+            self.set_images(paths)
 
     def use_black_preset(self):
         try:
@@ -994,15 +1079,15 @@ class MainWindow(QWidget):
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, APP_NAME, f"无法保存纯黑背景：{exc}")
             return
-        self._set_selection(image="纯黑背景", asset=asset)
+        self._set_selection(image="纯黑背景", asset=asset, source="still", frames=[])
 
-    def set_image(self, path):
+    def set_images(self, paths):
         try:
-            asset = normalize_image(path)
+            media = import_images(paths)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, APP_NAME, str(exc))
             return
-        self._set_selection(image=Path(path).name, asset=asset)
+        self._set_selection(**media)
 
     def set_fit(self, key):
         self._set_selection(fit=key)
@@ -1027,7 +1112,11 @@ class MainWindow(QWidget):
         self._update_config({**self.cfg, "auto_start": bool(enabled)})
 
     def preview(self):
-        if self.monitor_selector.currentData() and not self.drop_area.has_image():
+        monitor = self.monitor_selector.currentData()
+        if monitor and not monitor_settings(self.cfg, monitor)["covered"]:
+            QMessageBox.information(self, APP_NAME, "此显示器已设为不覆盖。")
+            return
+        if monitor and not self.drop_area.has_image():
             QMessageBox.information(self, APP_NAME, "请先给这块显示器设置图片。")
             return
         self.previewing = True
@@ -1114,14 +1203,14 @@ class MainWindow(QWidget):
         self._service_installed = installed
         if installed:
             self.service_label.setText("守护组件：已安装（SYSTEM 权限）")
-            self.service_btn.setText("卸载" if (RUNTIME_DIR / "version-2").exists() else "更新")
+            self.service_btn.setText("卸载" if (RUNTIME_DIR / "version-3").exists() else "更新")
         else:
             self.service_label.setText("守护组件：未安装，无法覆盖 UU 自带屏保")
             self.service_btn.setText("安装")
 
     def toggle_service(self):
-        current = (RUNTIME_DIR / "version-2").exists()
-        if self._service_installed and not current:
+        current = (RUNTIME_DIR / "version-3").exists()
+        if self._service_installed and not (RUNTIME_DIR / "version-2").exists():
             answer = QMessageBox.question(self, APP_NAME, "请先关闭旧版正在使用的 UU 隐私屏保。现在更新守护组件？")
             if answer != QMessageBox.Yes:
                 return

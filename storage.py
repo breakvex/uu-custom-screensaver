@@ -16,34 +16,57 @@ SHARED_DIR = Path(r"C:\ProgramData\UUPrivacyScreensaver")
 FIT_MODES = ("cover", "contain", "stretch")
 MAX_PIXELS = 16_000_000
 MAX_EDGE = 8192
+MAX_FRAMES = 300
+MAX_SEQUENCE_PIXELS = 32_000_000
+CONFIG_LIMIT = 512 * 1024
 BITMAP_HEADER = struct.Struct("<4sII")
 ASSET_ID = re.compile(r"[a-f0-9]{64}")
-DEFAULT_CONFIG = {"image": "", "asset": "", "fit": "cover", "enabled": True,
-                  "auto_start": False, "monitors": {}}
+CONTENT_DEFAULTS = {
+    "image": "", "asset": "", "fit": "cover", "frames": [], "source": "still",
+    "interval": 5, "shift": False, "covered": True,
+}
+
+
+def clean_content(data):
+    entry = {key: data.get(key, default) for key, default in CONTENT_DEFAULTS.items()}
+    for key in ("asset", "image"):
+        if not isinstance(entry[key], str):
+            entry[key] = ""
+    if entry["fit"] not in FIT_MODES:
+        entry["fit"] = "cover"
+    if entry["source"] not in ("still", "gif", "slideshow"):
+        entry["source"] = "still"
+    interval = entry["interval"]
+    entry["interval"] = min(300, max(1, interval)) if type(interval) is int else 5
+    entry["shift"] = entry["shift"] is True
+    entry["covered"] = entry["covered"] is not False
+    frames = entry["frames"]
+    if not isinstance(frames, list) or len(frames) > MAX_FRAMES:
+        raise ValueError("轮播帧列表无效")
+    for frame in frames:
+        if (not isinstance(frame, list) or len(frame) != 2 or not isinstance(frame[0], str)
+                or not ASSET_ID.fullmatch(frame[0]) or type(frame[1]) is not int
+                or not 40 <= frame[1] <= 600_000):
+            raise ValueError("轮播帧或持续时间无效")
+    return entry
 
 
 def clean_config(data):
-    cfg = dict(DEFAULT_CONFIG)
-    cfg.update({key: data[key] for key in cfg if key in data})
-    cfg["fit"] = cfg["fit"] if cfg["fit"] in FIT_MODES else "cover"
-    cfg["enabled"] = cfg["enabled"] is True
-    for key in ("asset", "image"):
-        if not isinstance(cfg[key], str):
-            cfg[key] = ""
-    monitors = cfg["monitors"]
+    cfg = clean_content(data)
+    cfg["covered"] = True
+    cfg["enabled"] = data.get("enabled", True) is True
+    cfg["auto_start"] = data.get("auto_start", False) is True
+    monitors = data.get("monitors", {})
     cfg["monitors"] = {
-        key: {"asset": value.get("asset", ""), "image": value.get("image", ""),
-              "fit": value.get("fit", "cover")}
+        key: clean_content(value)
         for key, value in monitors.items()
         if isinstance(value, dict)
-        and all(isinstance(value.get(field, ""), str) for field in ("asset", "image", "fit"))
     } if isinstance(monitors, dict) else {}
     return cfg
 
 
 def monitor_settings(cfg, monitor):
-    entry = cfg["monitors"].get(monitor) or cfg
-    return entry["asset"], entry["fit"] if entry["fit"] in FIT_MODES else "cover"
+    return cfg["monitors"].get(monitor, cfg)
 
 
 def atomic_write(path, data):
@@ -66,8 +89,11 @@ def atomic_write(path, data):
             temporary.unlink(missing_ok=True)
 
 
-def write_json(path, data):
-    atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+def write_json(path, data, *, limit=None):
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if limit is not None and len(encoded) > limit:
+        raise ValueError("配置文件过大")
+    atomic_write(path, encoded)
 
 
 def read_json(path, *, limit=64 * 1024):

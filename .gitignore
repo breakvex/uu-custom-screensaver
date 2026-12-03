@@ -3,6 +3,7 @@ __pycache__/
 build/
 dist/
 *.spec
+!package.spec
 .screenshots/
 *.log
 .testdata/

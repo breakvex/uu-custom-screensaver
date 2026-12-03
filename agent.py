@@ -10,7 +10,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from dataclasses import asdict, dataclass
 
-from storage import APP_ID, SHARED_DIR, clean_config, monitor_settings, read_bitmap, read_json, write_json
+from playback import Playback, image_rect
+from storage import APP_ID, CONFIG_LIMIT, SHARED_DIR, clean_config, monitor_settings, read_bitmap, read_json, write_json
 
 TEST_WINDOW_CLASS = "UUPrivacyScreensaverTestWindow"
 PRIVACY_WINDOW_CLASSES = (
@@ -404,14 +405,6 @@ def get_monitors():
     return sorted(monitors, key=lambda monitor: monitor.name)
 
 
-def image_rect(src_w, src_h, width, height, fit):
-    if fit == "stretch":
-        return 0, 0, width, height
-    scale = min(width / src_w, height / src_h) if fit == "contain" else max(width / src_w, height / src_h)
-    draw_w, draw_h = max(1, round(src_w * scale)), max(1, round(src_h * scale))
-    return (width - draw_w) // 2, (height - draw_h) // 2, draw_w, draw_h
-
-
 class OverlayWindow:
     def __init__(self, rect):
         self.rect = rect
@@ -424,14 +417,14 @@ class OverlayWindow:
         if not self.hwnd:
             raise RuntimeError("创建覆盖窗口失败")
 
-    def prepare(self, bitmap, fit):
+    def prepare(self, bitmap, fit, shift=False):
         if sys.getwindowsversion().build < 19041:
             raise RuntimeError("系统版本不支持捕获排除（需要 Windows 10 2004 或更新版本）")
         if not user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE):
             raise RuntimeError("设置捕获排除失败")
-        self.draw(bitmap, fit)
+        self.draw(bitmap, fit, shift)
 
-    def draw(self, bitmap, fit):
+    def draw(self, bitmap, fit, shift=False, offset=(0, 0)):
         left, top, right, bottom = self.rect
         width, height = right - left, bottom - top
         src_w, src_h, pixels = bitmap
@@ -458,7 +451,7 @@ class OverlayWindow:
             info.bmiHeader.biHeight = -src_h
             info.bmiHeader.biPlanes = 1
             info.bmiHeader.biBitCount = 32
-            x, y, draw_w, draw_h = image_rect(src_w, src_h, width, height, fit)
+            x, y, draw_w, draw_h = image_rect(src_w, src_h, width, height, fit, shift, offset)
             drawn = gdi32.StretchDIBits(
                 memory_dc, x, y, draw_w, draw_h, 0, 0, src_w, src_h,
                 ctypes.c_char_p(pixels), ctypes.byref(info), DIB_RGB_COLORS, SRCCOPY,
@@ -520,6 +513,9 @@ class Agent:
         self.status_path = runtime_dir / f"status-{session}.json"
         self.journal_path = runtime_dir / f"restore-{session}.json"
         self.overlays = []
+        self.frame_keys = []
+        self.play_started_ms = 0
+        self.next_frame_ms = None
         self.current_key = None
         self.status_key = None
         self.last_report = 0.0
@@ -550,9 +546,11 @@ class Agent:
             self.journal_path.unlink(missing_ok=True)
 
     def destroy_overlays(self):
-        for window in self.overlays:
+        for window, _ in self.overlays:
             window.destroy()
         self.overlays.clear()
+        self.frame_keys.clear()
+        self.next_frame_ms = None
         self.current_key = None
 
     def restore(self, hwnd):
@@ -578,6 +576,8 @@ class Agent:
         return True
 
     def fail(self, detail):
+        self.next_frame_ms = None
+        self.current_key = None
         if self.deactivate():
             self.report("error", detail)
 
@@ -597,18 +597,37 @@ class Agent:
             move_window(hwnd, *item["destination"])
 
     def prepare(self, layout):
-        bitmaps = {}
-        for monitor, asset, fit in layout:
-            if asset not in bitmaps:
-                bitmaps[asset] = read_bitmap(self.data_dir, asset)
-            self.overlays.append(OverlayWindow(monitor.rect))
-            self.overlays[-1].prepare(bitmaps[asset], fit)
-        for overlay in self.overlays:
+        checked_frames = set()
+        for _, playback in layout:
+            for asset in playback.assets[1:]:
+                if asset not in checked_frames:
+                    read_bitmap(self.data_dir, asset)
+                    checked_frames.add(asset)
+        for monitor, playback in layout:
+            overlay = OverlayWindow(monitor.rect)
+            self.overlays.append((overlay, playback))
+            asset = playback.assets[0]
+            overlay.prepare(read_bitmap(self.data_dir, asset), playback.fit, playback.shift)
+            self.frame_keys.append((asset, (0, 0)))
+        for overlay, _ in self.overlays:
             overlay.show()
+        self.play_started_ms = time.monotonic_ns() // 1_000_000
+        self.animate(self.play_started_ms)
+
+    def animate(self, now_ms):
+        self.next_frame_ms = None
+        for index, (overlay, playback) in enumerate(self.overlays):
+            asset, offset, delay = playback.sample(now_ms - self.play_started_ms)
+            if (asset, offset) != self.frame_keys[index]:
+                overlay.draw(read_bitmap(self.data_dir, asset), playback.fit, playback.shift, offset)
+                self.frame_keys[index] = asset, offset
+            if delay is not None:
+                deadline = now_ms + delay
+                self.next_frame_ms = deadline if self.next_frame_ms is None else min(self.next_frame_ms, deadline)
 
     def tick(self):
         try:
-            cfg = clean_config(read_json(self.data_dir / "config.json"))
+            cfg = clean_config(read_json(self.data_dir / "config.json", limit=CONFIG_LIMIT))
         except FileNotFoundError:
             cfg = clean_config({})
         if not cfg["enabled"]:
@@ -631,9 +650,14 @@ class Agent:
         if not monitors:
             self.fail("没有可用的显示器")
             return
-        layout = tuple((monitor, *monitor_settings(cfg, monitor.name)) for monitor in monitors)
-        if any(not asset for _, asset, _ in layout):
-            self.fail("仍有显示器未配置可用图片")
+        entries = ((monitor, monitor_settings(cfg, monitor.name)) for monitor in monitors)
+        layout = tuple((monitor, Playback.from_settings(entry)) for monitor, entry in entries if entry["covered"])
+        if not layout:
+            if self.deactivate():
+                self.report("paused", "没有选中要覆盖的显示器")
+            return
+        if any(not playback.assets for _, playback in layout):
+            self.fail("仍有选中的显示器未配置可用图片")
             return
 
         key = (tuple(windows), layout)
@@ -642,12 +666,12 @@ class Agent:
                 return
             self.prepare(layout)
             self.current_key = key
-        elif not all(overlay.keep_top() for overlay in self.overlays):
+        elif not all(overlay.keep_top() for overlay, _ in self.overlays):
             self.fail("覆盖窗口失效或捕获排除已关闭")
             return
         for window in windows:
             self.park(window, monitors)
-        self.report("active", f"已覆盖 {len(monitors)} 块屏幕")
+        self.report("active", f"已覆盖 {len(layout)} / {len(monitors)} 块屏幕")
 
     def should_stop(self):
         return self.stop_path.exists() or (
@@ -659,13 +683,25 @@ class Agent:
             pump_messages()
             time.sleep(0.3)
         try:
-            while not self.should_stop():
+            next_check_ms = 0
+            while True:
+                now_ms = time.monotonic_ns() // 1_000_000
                 try:
-                    self.tick()
+                    if now_ms >= next_check_ms:
+                        if self.should_stop():
+                            break
+                        self.tick()
+                        next_check_ms = now_ms + 300
+                    if self.next_frame_ms is not None and now_ms >= self.next_frame_ms:
+                        self.animate(now_ms)
                 except (OSError, RuntimeError, ValueError) as exc:
                     self.fail(str(exc))
+                    next_check_ms = now_ms + 300
                 pump_messages()
-                time.sleep(0.3)
+                deadline = min(next_check_ms, self.next_frame_ms or next_check_ms)
+                remaining = deadline - time.monotonic_ns() // 1_000_000
+                if remaining > 0:
+                    time.sleep(remaining / 1000)
         finally:
             while not self.deactivate():
                 pump_messages()
