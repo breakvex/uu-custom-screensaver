@@ -1,32 +1,18 @@
-"""UU 自定义屏保 - SYSTEM 守护代理
-
-由计划任务以 SYSTEM 身份启动，在用户会话中创建全屏覆盖窗口，
-显示用户选择的图片。覆盖窗口会：
-  1) 把 UU 隐私屏保窗口设为所有者，保证始终位于其上方；
-  2) 设置 WDA_EXCLUDEFROMCAPTURE，不出现在远控画面里。
-
-用法：
-  ... exe --launcher   以 SYSTEM 运行，负责把 --agent 投放到当前用户会话
-  ... exe --agent      实际绘制覆盖层的代理（SYSTEM，用户桌面）
-"""
+"""Win32 overlay and SYSTEM session launcher for UU privacy screensavers."""
 
 import ctypes
 import ctypes.wintypes as wt
-import json
 import logging
 import os
 import sys
 import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from dataclasses import asdict, dataclass
 
-from PIL import Image, ImageOps
+from storage import APP_ID, SHARED_DIR, clean_config, monitor_settings, read_bitmap, read_json, write_json
 
-APP_ID = "UUPrivacyScreensaver"
-CONFIG_DIR = Path(os.environ.get("UU_SCREENSAVER_DATA_DIR") or r"C:\ProgramData\UUPrivacyScreensaver")
-CONFIG_PATH = CONFIG_DIR / "config.json"
-LOG_PATH = CONFIG_DIR / "agent.log"
-
+TEST_WINDOW_CLASS = "UUPrivacyScreensaverTestWindow"
 PRIVACY_WINDOW_CLASSES = (
     "GameViewerPrivateWindowClass",
     "GameViewerPrivacyMonitorWindowClass",
@@ -35,8 +21,9 @@ PRIVACY_WINDOW_TITLES = (
     "GameViewerPrivateWindowName",
     "GameViewerPrivacyMonitorWindowName",
 )
+GUARD_DIR = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "UU自定义屏保"
+RUNTIME_DIR = GUARD_DIR / "runtime"
 
-DEFAULT_CONFIG = {"image": "", "fit": "cover", "enabled": True}
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -46,12 +33,12 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 log = logging.getLogger(APP_ID)
 
 
-def setup_logging(prefix: str) -> None:
+def setup_logging(prefix: str, directory: Path) -> None:
     log.setLevel(logging.INFO)
     try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True)
         handler = RotatingFileHandler(
-            CONFIG_DIR / f"{prefix}.log", maxBytes=512 * 1024, backupCount=2, encoding="utf-8"
+            directory / f"{prefix}.log", maxBytes=512 * 1024, backupCount=2, encoding="utf-8"
         )
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         log.addHandler(handler)
@@ -105,21 +92,13 @@ class BITMAPINFO(ctypes.Structure):
     _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wt.DWORD * 3)]
 
 
-class BLENDFUNCTION(ctypes.Structure):
-    _fields_ = [
-        ("BlendOp", ctypes.c_ubyte),
-        ("BlendFlags", ctypes.c_ubyte),
-        ("SourceConstantAlpha", ctypes.c_ubyte),
-        ("AlphaFormat", ctypes.c_ubyte),
-    ]
-
-
-class MONITORINFO(ctypes.Structure):
+class MONITORINFOEX(ctypes.Structure):
     _fields_ = [
         ("cbSize", wt.DWORD),
         ("rcMonitor", wt.RECT),
         ("rcWork", wt.RECT),
         ("dwFlags", wt.DWORD),
+        ("szDevice", wt.WCHAR * 32),
     ]
 
 
@@ -194,39 +173,37 @@ user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
 user32.UpdateLayeredWindow.argtypes = [
     wt.HWND, wt.HDC, ctypes.POINTER(wt.POINT), ctypes.POINTER(wt.SIZE),
     wt.HDC, ctypes.POINTER(wt.POINT), wt.COLORREF,
-    ctypes.POINTER(BLENDFUNCTION), wt.DWORD,
+    ctypes.c_void_p, wt.DWORD,
 ]
 user32.UpdateLayeredWindow.restype = wt.BOOL
 user32.EnumDisplayMonitors.argtypes = [wt.HDC, ctypes.c_void_p, MONITORENUMPROC, wt.LPARAM]
-user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(MONITORINFO)]
+user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(MONITORINFOEX)]
 user32.GetMonitorInfoW.restype = wt.BOOL
-user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
-user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
-user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.GetWindowDisplayAffinity.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.IsWindow.argtypes = [wt.HWND]
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetWindowThreadProcessId.restype = wt.DWORD
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
 user32.DestroyWindow.argtypes = [wt.HWND]
 user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
 
-# 层级带（z-band）：UU 隐私窗口在 band 2，普通窗口在 band 1，
-# 带宽层级无法用置顶/owner 跨越，必须把覆盖层也提升到同一带。
-try:
-    user32.GetWindowBand.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
-    user32.GetWindowBand.restype = wt.BOOL
-    user32.SetWindowBand.argtypes = [wt.HWND, wt.HWND, wt.DWORD]
-    user32.SetWindowBand.restype = wt.BOOL
-except AttributeError:  # pragma: no cover - 老系统没有该 API
-    pass
-
 gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
 gdi32.CreateCompatibleDC.restype = wt.HDC
-gdi32.CreateDIBSection.argtypes = [wt.HDC, ctypes.POINTER(BITMAPINFO), wt.UINT, ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD]
-gdi32.CreateDIBSection.restype = wt.HANDLE
+gdi32.CreateCompatibleBitmap.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.CreateCompatibleBitmap.restype = wt.HANDLE
 gdi32.SelectObject.argtypes = [wt.HDC, wt.HANDLE]
+gdi32.SelectObject.restype = wt.HANDLE
 gdi32.DeleteObject.argtypes = [wt.HANDLE]
 gdi32.DeleteDC.argtypes = [wt.HDC]
-gdi32.GdiFlush.restype = wt.BOOL
+gdi32.PatBlt.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.DWORD]
+gdi32.SetStretchBltMode.argtypes = [wt.HDC, ctypes.c_int]
+gdi32.SetBrushOrgEx.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.POINTER(wt.POINT)]
+gdi32.StretchDIBits.argtypes = [
+    wt.HDC, *([ctypes.c_int] * 8), ctypes.c_void_p,
+    ctypes.POINTER(BITMAPINFO), wt.UINT, wt.DWORD,
+]
 
 advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
 advapi32.DuplicateTokenEx.argtypes = [wt.HANDLE, wt.DWORD, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(wt.HANDLE)]
@@ -238,30 +215,27 @@ advapi32.CreateProcessAsUserW.argtypes = [
     wt.DWORD, ctypes.c_void_p, wt.LPCWSTR, ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
 ]
 advapi32.CreateProcessAsUserW.restype = wt.BOOL
-advapi32.CreateProcessWithTokenW.argtypes = [
-    wt.HANDLE, wt.DWORD, wt.LPCWSTR, wt.LPWSTR, wt.DWORD, ctypes.c_void_p, wt.LPCWSTR,
-    ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
-]
-advapi32.CreateProcessWithTokenW.restype = wt.BOOL
-
 kernel32.GetModuleHandleW.restype = wt.HANDLE
 kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 kernel32.OpenProcess.restype = wt.HANDLE
 kernel32.CloseHandle.argtypes = [wt.HANDLE]
-kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
 kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
 kernel32.WaitForSingleObject.restype = wt.DWORD
 kernel32.WTSGetActiveConsoleSessionId.restype = wt.DWORD
+
+kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+kernel32.GetProcessTimes.argtypes = [wt.HANDLE, *([ctypes.POINTER(wt.FILETIME)] * 4)]
+kernel32.ProcessIdToSessionId.argtypes = [wt.DWORD, ctypes.POINTER(wt.DWORD)]
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+kernel32.CreateMutexW.restype = wt.HANDLE
 
 # ---------------------------------------------------------------- 常量
 HWND_TOPMOST = wt.HWND(-1)
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
-SWP_SHOWWINDOW = 0x0040
+SWP_NOZORDER = 0x0004
 SW_SHOWNOACTIVATE = 4
-GWLP_HWNDPARENT = -8
-WDA_MONITOR = 0x1
 WDA_EXCLUDEFROMCAPTURE = 0x11
 WS_POPUP = 0x80000000
 WS_EX_TOPMOST = 0x8
@@ -269,11 +243,11 @@ WS_EX_TRANSPARENT = 0x20
 WS_EX_TOOLWINDOW = 0x80
 WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
-ULW_ALPHA = 0x2
-AC_SRC_OVER = 0x00
-AC_SRC_ALPHA = 0x01
+ULW_OPAQUE = 0x4
+HALFTONE = 4
+SRCCOPY = 0x00CC0020
+BLACKNESS = 0x00000042
 DIB_RGB_COLORS = 0
-TOKEN_ALL_ACCESS = 0xF01FF
 TOKEN_QUERY = 0x8
 TOKEN_ADJUST_PRIVILEGES = 0x20
 TOKEN_DUPLICATE = 0x2
@@ -286,12 +260,11 @@ TOKEN_SESSION_ID = 12
 SE_PRIVILEGE_ENABLED = 0x2
 WAIT_TIMEOUT = 0x102
 CREATE_UNICODE_ENVIRONMENT = 0x400
-LOGON_WITH_PROFILE = 0x1
 
 WM_NCHITTEST = 0x0084
 WM_MOUSEACTIVATE = 0x0021
 HTTRANSPARENT = -1
-MA_NOACTIVATEANDEAT = 4
+MA_NOACTIVATE = 3
 
 _wndproc_ref = None
 
@@ -301,7 +274,7 @@ def _overlay_wndproc(hwnd, msg, wparam, lparam):
     if msg == WM_NCHITTEST:
         return HTTRANSPARENT
     if msg == WM_MOUSEACTIVATE:
-        return MA_NOACTIVATEANDEAT
+        return MA_NOACTIVATE
     return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
 
@@ -317,249 +290,212 @@ def window_title(hwnd) -> str:
     return buf.value
 
 
-def find_privacy_window() -> int:
-    found = []
+@dataclass(frozen=True)
+class PrivacyWindow:
+    hwnd: int
+    pid: int
+    thread: int
+    created: int
+    executable: str
 
-    def _cb(hwnd, _lparam):
+
+def process_details(pid):
+    process = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not process:
+        return None
+    try:
+        filename = ctypes.create_unicode_buffer(32768)
+        length = wt.DWORD(len(filename))
+        times = [wt.FILETIME() for _ in range(4)]
+        if not kernel32.QueryFullProcessImageNameW(process, 0, filename, ctypes.byref(length)):
+            return None
+        if not kernel32.GetProcessTimes(process, *(ctypes.byref(value) for value in times)):
+            return None
+        creation = times[0]
+        return filename.value, (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+    finally:
+        kernel32.CloseHandle(process)
+
+
+def window_identity(hwnd):
+    pid = wt.DWORD()
+    thread = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    details = process_details(pid.value) if thread else None
+    if details is None:
+        return None
+    filename, created = details
+    return PrivacyWindow(hwnd, pid.value, thread, created, filename)
+
+
+def trusted_uu_executable(filename):
+    path = Path(filename)
+    if path.name.lower() not in {"gameviewerserver.exe", "gameviewer.exe"}:
+        return False
+    program_roots = ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
+    return any(path.is_relative_to(Path(os.environ[name])) for name in program_roots if name in os.environ)
+
+
+def find_privacy_windows(test_mode):
+    found = []
+    unverified = False
+
+    def capture(hwnd, _lparam):
+        nonlocal unverified
         try:
             if not user32.IsWindowVisible(hwnd):
                 return True
-            if window_class_name(hwnd) in PRIVACY_WINDOW_CLASSES:
-                found.append(hwnd)
-                return False
-            if window_title(hwnd) in PRIVACY_WINDOW_TITLES:
-                found.append(hwnd)
-                return False
-        except Exception:  # noqa: BLE001
-            pass
+            if test_mode:
+                matches = window_class_name(hwnd) == TEST_WINDOW_CLASS
+            else:
+                matches = (window_class_name(hwnd) in PRIVACY_WINDOW_CLASSES
+                           or window_title(hwnd) in PRIVACY_WINDOW_TITLES)
+            if matches:
+                identity = window_identity(hwnd)
+                if identity and (test_mode or trusted_uu_executable(identity.executable)):
+                    found.append(identity)
+                else:
+                    unverified = True
+        except Exception:
+            log.exception("识别隐私窗口失败")
         return True
 
-    user32.EnumWindows(WNDENUMPROC(_cb), 0)
-    return int(found[0]) if found else 0
+    if not user32.EnumWindows(WNDENUMPROC(capture), 0):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return sorted(found, key=lambda window: window.hwnd), unverified
 
 
-def window_band(hwnd: int) -> int:
-    """读取窗口所在的 z-band（0 表示读不到）。"""
-    try:
-        value = wt.DWORD(0)
-        if user32.GetWindowBand(hwnd, ctypes.byref(value)):
-            return int(value.value)
-    except Exception:  # noqa: BLE001
-        pass
-    return 0
-
-
-SWP_NOSIZE = 0x1
-SWP_NOACTIVATE = 0x10
-SWP_NOZORDER = 0x4
-
-
-def push_off_screen(hwnd: int) -> bool:
-    """把 UU 隐私窗口移到屏幕外。
-
-    UU 的隐私窗口运行在 band 2（UIAccess 层级），普通/SYSTEM 进程都无法通过
-    SetWindowBand 提升层级，因此改为把 UU 窗口挪走，让我们的覆盖层露出来。
-    """
+def window_rect(hwnd):
     rect = wt.RECT()
     if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-        return False
-    if rect.left <= -5000:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def move_window(hwnd, x, y):
+    if not user32.SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if window_rect(hwnd)[:2] != (x, y):
+        raise RuntimeError("UU 窗口未移动到预期位置")
+
+
+@dataclass(frozen=True)
+class Monitor:
+    name: str
+    rect: tuple[int, int, int, int]
+
+
+def get_monitors():
+    monitors = []
+    failed = False
+
+    def capture(hmon, _hdc, _rect, _lp):
+        nonlocal failed
+        info = MONITORINFOEX()
+        info.cbSize = ctypes.sizeof(info)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            rect = info.rcMonitor
+            monitors.append(Monitor(info.szDevice, (rect.left, rect.top, rect.right, rect.bottom)))
+        else:
+            failed = True
         return True
-    ok = user32.SetWindowPos(
-        hwnd, None, -10000, -10000, 0, 0,
-        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-    )
-    if ok:
-        log.info("已将 UU 隐私窗口移出屏幕")
-    else:
-        log.info("移出 UU 隐私窗口失败 err=%s", ctypes.get_last_error())
-    return bool(ok)
+
+    if not user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(capture), 0) or failed:
+        raise RuntimeError("无法读取所有显示器")
+    return sorted(monitors, key=lambda monitor: monitor.name)
 
 
-def get_monitors() -> list[tuple[int, int, int, int]]:
-    rects = []
-
-    def _cb(hmon, _hdc, _rect, _lp):
-        mi = MONITORINFO()
-        mi.cbSize = ctypes.sizeof(MONITORINFO)
-        if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-            r = mi.rcMonitor
-            rects.append((r.left, r.top, r.right, r.bottom))
-        return True
-
-    user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(_cb), 0)
-    return rects
-
-
-def load_config() -> tuple[dict, float]:
-    cfg = dict(DEFAULT_CONFIG)
-    mtime = 0.0
-    try:
-        if CONFIG_PATH.exists():
-            mtime = CONFIG_PATH.stat().st_mtime
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                for key in DEFAULT_CONFIG:
-                    if key in data:
-                        cfg[key] = data[key]
-    except Exception as exc:  # noqa: BLE001
-        log.warning("读取配置失败: %s", exc)
-    if cfg.get("fit") not in ("cover", "contain", "stretch"):
-        cfg["fit"] = "cover"
-    return cfg, mtime
-
-
-def render_image(path: str, size: tuple[int, int], fit: str) -> bytes | None:
-    try:
-        img = Image.open(path)
-        img = ImageOps.exif_transpose(img).convert("RGBA")
-    except Exception as exc:  # noqa: BLE001
-        log.warning("图片读取失败 %s: %s", path, exc)
-        return None
-    w, h = size
-    if w <= 0 or h <= 0:
-        return None
+def image_rect(src_w, src_h, width, height, fit):
     if fit == "stretch":
-        out = img.resize((w, h), Image.LANCZOS)
-    elif fit == "contain":
-        thumb = img.copy()
-        thumb.thumbnail((w, h), Image.LANCZOS)
-        out = Image.new("RGBA", (w, h), (0, 0, 0, 255))
-        out.paste(thumb, ((w - thumb.width) // 2, (h - thumb.height) // 2), thumb)
-    else:
-        out = ImageOps.fit(img, (w, h), Image.LANCZOS)
-    # DIB 要求 BGRA 内存序：split 返回 (R,G,B,A)，重排为 (B,G,R,A)
-    r, g, b, a = out.split()
-    return Image.merge("RGBA", (b, g, r, a)).tobytes()
+        return 0, 0, width, height
+    scale = min(width / src_w, height / src_h) if fit == "contain" else max(width / src_w, height / src_h)
+    draw_w, draw_h = max(1, round(src_w * scale)), max(1, round(src_h * scale))
+    return (width - draw_w) // 2, (height - draw_h) // 2, draw_w, draw_h
 
 
 class OverlayWindow:
-    def __init__(self, rect: tuple[int, int, int, int]):
+    def __init__(self, rect):
         self.rect = rect
-        self.hwnd = 0
-        self.dc = 0
-        self.memdc = 0
-        self.hbmp = 0
-        self.owner = 0
-        self.band = 0
-        self.band_failed = False
-        self._create()
-
-    def _create(self) -> None:
-        x1, y1, x2, y2 = self.rect
+        left, top, right, bottom = rect
         self.hwnd = user32.CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            "UUPrivacyOverlayWindow",
-            "",
-            WS_POPUP,
-            x1,
-            y1,
-            x2 - x1,
-            y2 - y1,
-            None,
-            None,
-            kernel32.GetModuleHandleW(None),
-            None,
+            "UUPrivacyOverlayWindow", "", WS_POPUP, left, top, right - left, bottom - top,
+            None, None, kernel32.GetModuleHandleW(None), None,
         )
         if not self.hwnd:
-            log.error("创建覆盖窗口失败 err=%s", ctypes.get_last_error())
-            return
-        ok = user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE)
-        if not ok:
-            user32.SetWindowDisplayAffinity(self.hwnd, WDA_MONITOR)
-        log.info("覆盖窗口 hwnd=%s rect=%s exclude_capture=%s", self.hwnd, self.rect, ok)
+            raise RuntimeError("创建覆盖窗口失败")
 
-    def set_image(self, data: bytes) -> None:
-        if not self.hwnd:
-            return
-        x1, y1, x2, y2 = self.rect
-        w, h = x2 - x1, y2 - y1
-        if w <= 0 or h <= 0:
-            return
-        if self.memdc:
-            gdi32.DeleteObject(self.hbmp)
-            gdi32.DeleteDC(self.memdc)
-            user32.ReleaseDC(None, self.dc)
-            self.memdc = self.dc = self.hbmp = 0
-        self.dc = user32.GetDC(None)
-        self.memdc = gdi32.CreateCompatibleDC(self.dc)
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = w
-        bmi.bmiHeader.biHeight = -h
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = 0
-        bits = ctypes.c_void_p()
-        self.hbmp = gdi32.CreateDIBSection(self.dc, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits), None, 0)
-        if not self.hbmp:
-            log.error("CreateDIBSection 失败 err=%s", ctypes.get_last_error())
-            return
-        gdi32.SelectObject(self.memdc, self.hbmp)
-        ctypes.memmove(bits, data, min(len(data), w * h * 4))
-        gdi32.GdiFlush()
-        size = wt.SIZE(w, h)
-        src = wt.POINT(0, 0)
-        dst = wt.POINT(x1, y1)
-        blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
-        user32.UpdateLayeredWindow(
-            self.hwnd, self.dc, ctypes.byref(dst), ctypes.byref(size),
-            self.memdc, ctypes.byref(src), 0, ctypes.byref(blend), ULW_ALPHA,
-        )
-        user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+    def prepare(self, bitmap, fit):
+        if sys.getwindowsversion().build < 19041:
+            raise RuntimeError("系统版本不支持捕获排除（需要 Windows 10 2004 或更新版本）")
+        if not user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE):
+            raise RuntimeError("设置捕获排除失败")
+        self.draw(bitmap, fit)
 
-    def set_band(self, target: int) -> bool:
-        """把覆盖层提升到指定 z-band（UU 隐私窗口在 band 2）。"""
-        if not self.hwnd or target <= 1:
-            return True
-        if self.band == target:
-            return True
-        if self.band_failed:
-            return False
+    def draw(self, bitmap, fit):
+        left, top, right, bottom = self.rect
+        width, height = right - left, bottom - top
+        src_w, src_h, pixels = bitmap
+        screen_dc = user32.GetDC(None)
+        if not screen_dc:
+            raise RuntimeError("无法获取屏幕绘图上下文")
+        memory_dc = surface = previous = None
         try:
-            ctypes.set_last_error(0)
-            if user32.SetWindowBand(self.hwnd, None, target):
-                self.band = target
-                log.info("提升覆盖层层级 band=%s", target)
-                return True
-            self.band_failed = True
-            log.info("提升覆盖层层级失败 band=%s err=%s（改用移出 UU 窗口策略）", target, ctypes.get_last_error())
-        except Exception as exc:  # noqa: BLE001
-            self.band_failed = True
-            log.info("提升覆盖层层级异常 %s", exc)
-        return False
-
-    def set_owner(self, owner: int) -> bool:
-        if not self.hwnd or not owner:
-            return False
-        if self.owner == owner:
-            return True
-        ctypes.set_last_error(0)
-        user32.SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, ctypes.c_ssize_t(owner))
-        readback = int(user32.GetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT))
-        ok = readback == owner
-        if ok:
-            self.owner = owner
-        else:
-            log.info("设置所有者失败 owner=%s readback=%s last_error=%s", owner, readback, ctypes.get_last_error())
-        return ok
-
-    def keep_top(self) -> None:
-        if self.hwnd:
-            user32.SetWindowPos(
-                self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            memory_dc = gdi32.CreateCompatibleDC(screen_dc)
+            surface = gdi32.CreateCompatibleBitmap(screen_dc, width, height)
+            if not memory_dc or not surface:
+                raise RuntimeError("无法分配覆盖图像")
+            previous = gdi32.SelectObject(memory_dc, surface)
+            if not previous or previous == ctypes.c_void_p(-1).value:
+                previous = None
+                raise RuntimeError("无法选中覆盖图像")
+            if not gdi32.PatBlt(memory_dc, 0, 0, width, height, BLACKNESS):
+                raise RuntimeError("无法填充覆盖窗口")
+            gdi32.SetStretchBltMode(memory_dc, HALFTONE)
+            gdi32.SetBrushOrgEx(memory_dc, 0, 0, None)
+            info = BITMAPINFO()
+            info.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            info.bmiHeader.biWidth = src_w
+            info.bmiHeader.biHeight = -src_h
+            info.bmiHeader.biPlanes = 1
+            info.bmiHeader.biBitCount = 32
+            x, y, draw_w, draw_h = image_rect(src_w, src_h, width, height, fit)
+            drawn = gdi32.StretchDIBits(
+                memory_dc, x, y, draw_w, draw_h, 0, 0, src_w, src_h,
+                ctypes.c_char_p(pixels), ctypes.byref(info), DIB_RGB_COLORS, SRCCOPY,
             )
+            if drawn in (0, -1):
+                raise RuntimeError("缩放覆盖图片失败")
+            size = wt.SIZE(width, height)
+            source, destination = wt.POINT(0, 0), wt.POINT(left, top)
+            if not user32.UpdateLayeredWindow(
+                self.hwnd, screen_dc, ctypes.byref(destination), ctypes.byref(size),
+                memory_dc, ctypes.byref(source), 0, None, ULW_OPAQUE,
+            ):
+                raise RuntimeError("更新覆盖窗口失败")
+        finally:
+            if previous:
+                gdi32.SelectObject(memory_dc, previous)
+            if surface:
+                gdi32.DeleteObject(surface)
+            if memory_dc:
+                gdi32.DeleteDC(memory_dc)
+            user32.ReleaseDC(None, screen_dc)
 
-    def destroy(self) -> None:
-        if self.hwnd:
-            user32.DestroyWindow(self.hwnd)
-            self.hwnd = 0
-        if self.memdc:
-            gdi32.DeleteObject(self.hbmp)
-            gdi32.DeleteDC(self.memdc)
-            user32.ReleaseDC(None, self.dc)
-            self.memdc = self.dc = self.hbmp = 0
+    def show(self):
+        user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+        if not self.keep_top():
+            raise RuntimeError("无法显示覆盖窗口")
+
+    def keep_top(self):
+        affinity = wt.DWORD()
+        return (user32.IsWindowVisible(self.hwnd)
+                and user32.GetWindowDisplayAffinity(self.hwnd, ctypes.byref(affinity))
+                and affinity.value == WDA_EXCLUDEFROMCAPTURE
+                and user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+
+    def destroy(self):
+        user32.DestroyWindow(self.hwnd)
 
 
 def register_overlay_class() -> None:
@@ -576,97 +512,165 @@ def register_overlay_class() -> None:
 
 
 class Agent:
-    def __init__(self) -> None:
-        self.cfg, self.mtime = load_config()
-        self.image_path = ""
-        self.fit = ""
-        self.overlays: list[OverlayWindow] = []
-        self.monitors: list[tuple[int, int, int, int]] = []
-        self.privacy = 0
-        self.last_render_key = None
+    def __init__(self, data_dir, runtime_dir, session, test_mode=False):
+        self.data_dir = data_dir
+        self.test_mode = test_mode
+        self.session = session
+        self.stop_path = runtime_dir / "stop.request"
+        self.status_path = runtime_dir / f"status-{session}.json"
+        self.journal_path = runtime_dir / f"restore-{session}.json"
+        self.overlays = []
+        self.current_key = None
+        self.status_key = None
+        self.last_report = 0.0
+        self.parked = {}
 
-    def reload_config(self) -> None:
-        if not CONFIG_PATH.exists():
-            return
+    def recover(self):
         try:
-            mtime = CONFIG_PATH.stat().st_mtime
-        except OSError:
+            journal = read_json(self.journal_path)
+        except FileNotFoundError:
+            return True
+        self.parked = {item["window"]["hwnd"]: item for item in journal["windows"]}
+        return self.deactivate()
+
+    def report(self, state, detail=""):
+        key = (state, detail)
+        now = time.monotonic()
+        if key == self.status_key and now - self.last_report < 2:
             return
-        if mtime != self.mtime:
-            self.mtime = mtime
-            self.cfg, _ = load_config()
-            log.info("配置更新 image=%s fit=%s enabled=%s", self.cfg.get("image"), self.cfg.get("fit"), self.cfg.get("enabled"))
-            self.last_render_key = None
+        if key != self.status_key:
+            log.info("%s %s", state, detail)
+        write_json(self.status_path, {"state": state, "detail": detail, "updated": time.time()})
+        self.status_key, self.last_report = key, now
 
-    def _ensure_overlays(self) -> None:
-        monitors = get_monitors()
-        if monitors != self.monitors:
-            self._destroy_overlays()
-            self.monitors = monitors
-            for rect in monitors:
-                overlay = OverlayWindow(rect)
-                if overlay.hwnd:
-                    self.overlays.append(overlay)
-        key = (self.cfg.get("image", ""), self.cfg.get("fit", "cover"), tuple(self.monitors))
-        if key != self.last_render_key:
-            self.last_render_key = key
-            path = self.cfg.get("image", "")
-            fit = self.cfg.get("fit", "cover")
-            if path and Path(path).exists():
-                for overlay in self.overlays:
-                    x1, y1, x2, y2 = overlay.rect
-                    data = render_image(path, (x2 - x1, y2 - y1), fit)
-                    if data:
-                        overlay.set_image(data)
-                log.info("渲染图片 %s (%s)", path, fit)
-            else:
-                log.warning("图片不存在: %s", path)
-
-    def _destroy_overlays(self) -> None:
-        for overlay in self.overlays:
-            overlay.destroy()
-        self.overlays.clear()
-        self.monitors = []
-        self.last_render_key = None
-
-    def tick(self) -> None:
-        self.reload_config()
-        privacy = find_privacy_window()
-        if privacy != self.privacy:
-            self.privacy = privacy
-            log.info("隐私窗口 %s hwnd=%s", "出现" if privacy else "消失", privacy)
-        enabled = bool(self.cfg.get("enabled", True))
-        has_image = bool(self.cfg.get("image")) and Path(self.cfg.get("image", "")).exists()
-        if privacy and enabled and has_image:
-            self._ensure_overlays()
-            band = window_band(privacy)
-            for overlay in self.overlays:
-                overlay.set_band(band)
-            # 覆盖层无法进入 UU 所在层级时，把 UU 窗口挪出屏幕
-            if band > 1:
-                push_off_screen(privacy)
-            all_owned = True
-            for overlay in self.overlays:
-                if not overlay.set_owner(privacy):
-                    all_owned = False
-            # owner 关系本身就能把覆盖层保持在上方；只有 owner 失败时才用置顶兜底。
-            if not all_owned:
-                for overlay in self.overlays:
-                    overlay.keep_top()
+    def save_journal(self):
+        if self.parked:
+            write_json(self.journal_path, {"windows": list(self.parked.values())})
         else:
-            if self.overlays:
-                log.info("撤下覆盖层")
-            self._destroy_overlays()
+            self.journal_path.unlink(missing_ok=True)
 
-    def run(self) -> None:
-        log.info("守护代理启动 pid=%s session=%s", os.getpid(), kernel32.WTSGetActiveConsoleSessionId())
-        while True:
-            try:
-                self.tick()
-                pump_messages()
-            except Exception as exc:  # noqa: BLE001
-                log.exception("代理循环异常: %s", exc)
+    def destroy_overlays(self):
+        for window in self.overlays:
+            window.destroy()
+        self.overlays.clear()
+        self.current_key = None
+
+    def restore(self, hwnd):
+        item = self.parked[hwnd]
+        original = PrivacyWindow(**item["window"])
+        if user32.IsWindow(hwnd):
+            current = window_identity(hwnd)
+            if current is None:
+                raise RuntimeError("暂时无法确认待恢复的 UU 窗口")
+            if current == original and window_rect(hwnd)[:2] == tuple(item["destination"]):
+                move_window(hwnd, *item["original"])
+        del self.parked[hwnd]
+        self.save_journal()
+
+    def deactivate(self):
+        try:
+            for hwnd in list(self.parked):
+                self.restore(hwnd)
+        except (OSError, RuntimeError) as exc:
+            self.report("restoring", f"正在重试恢复 UU 窗口：{exc}")
+            return False
+        self.destroy_overlays()
+        return True
+
+    def fail(self, detail):
+        if self.deactivate():
+            self.report("error", detail)
+
+    def park(self, window, monitors):
+        hwnd = window.hwnd
+        if window_identity(hwnd) != window or not user32.IsWindowVisible(hwnd):
+            raise RuntimeError("UU 窗口已变化")
+        rect = window_rect(hwnd)
+        item = self.parked.get(hwnd)
+        if item is None:
+            left = min(m.rect[0] for m in monitors) - (rect[2] - rect[0]) - 256
+            top = min(m.rect[1] for m in monitors) - (rect[3] - rect[1]) - 256
+            item = {"window": asdict(window), "original": rect[:2], "destination": (left, top)}
+            self.parked[hwnd] = item
+            self.save_journal()
+        if rect[:2] != tuple(item["destination"]):
+            move_window(hwnd, *item["destination"])
+
+    def prepare(self, layout):
+        bitmaps = {}
+        for monitor, asset, fit in layout:
+            if asset not in bitmaps:
+                bitmaps[asset] = read_bitmap(self.data_dir, asset)
+            self.overlays.append(OverlayWindow(monitor.rect))
+            self.overlays[-1].prepare(bitmaps[asset], fit)
+        for overlay in self.overlays:
+            overlay.show()
+
+    def tick(self):
+        try:
+            cfg = clean_config(read_json(self.data_dir / "config.json"))
+        except FileNotFoundError:
+            cfg = clean_config({})
+        if not cfg["enabled"]:
+            if self.deactivate():
+                self.report("paused")
+            return
+
+        windows, unverified = find_privacy_windows(self.test_mode)
+        if not windows:
+            if unverified:
+                self.fail("检测到同名窗口，但无法确认它属于受支持的 UU 进程")
+            elif self.deactivate():
+                self.report("waiting")
+            return
+        if unverified:
+            self.fail("存在无法确认归属的隐私窗口")
+            return
+
+        monitors = get_monitors()
+        if not monitors:
+            self.fail("没有可用的显示器")
+            return
+        layout = tuple((monitor, *monitor_settings(cfg, monitor.name)) for monitor in monitors)
+        if any(not asset for _, asset, _ in layout):
+            self.fail("仍有显示器未配置可用图片")
+            return
+
+        key = (tuple(windows), layout)
+        if key != self.current_key:
+            if not self.deactivate():
+                return
+            self.prepare(layout)
+            self.current_key = key
+        elif not all(overlay.keep_top() for overlay in self.overlays):
+            self.fail("覆盖窗口失效或捕获排除已关闭")
+            return
+        for window in windows:
+            self.park(window, monitors)
+        self.report("active", f"已覆盖 {len(monitors)} 块屏幕")
+
+    def should_stop(self):
+        return self.stop_path.exists() or (
+            not self.test_mode and kernel32.WTSGetActiveConsoleSessionId() != self.session
+        )
+
+    def run(self):
+        while not self.recover():
+            pump_messages()
             time.sleep(0.3)
+        try:
+            while not self.should_stop():
+                try:
+                    self.tick()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self.fail(str(exc))
+                pump_messages()
+                time.sleep(0.3)
+        finally:
+            while not self.deactivate():
+                pump_messages()
+                time.sleep(0.3)
+            self.report("stopped")
 
 
 # ---------------------------------------------------------------- SYSTEM 启动器
@@ -711,9 +715,12 @@ def spawn_agent_in_session(session: int) -> PROCESS_INFORMATION | None:
     sid = wt.DWORD(session)
     if not advapi32.SetTokenInformation(dup, TOKEN_SESSION_ID, ctypes.byref(sid), ctypes.sizeof(sid)):
         log.error("SetTokenInformation 失败 err=%s", ctypes.get_last_error())
+        kernel32.CloseHandle(token)
+        kernel32.CloseHandle(dup)
+        return None
 
     exe = sys.executable
-    cmdline = f'"{exe}" --agent'
+    cmdline = ctypes.create_unicode_buffer(f'"{exe}" --agent')
     log.info("准备投放代理 exe=%s exists=%s", exe, os.path.exists(exe))
     si = STARTUPINFOW()
     si.cb = ctypes.sizeof(STARTUPINFOW)
@@ -724,13 +731,6 @@ def spawn_agent_in_session(session: int) -> PROCESS_INFORMATION | None:
         CREATE_UNICODE_ENVIRONMENT, None, None, ctypes.byref(si), ctypes.byref(pi),
     )
     err = ctypes.get_last_error()
-    if not ok:
-        log.warning("CreateProcessAsUser 失败 err=%s，尝试 CreateProcessWithTokenW", err)
-        ok = advapi32.CreateProcessWithTokenW(
-            dup, LOGON_WITH_PROFILE, None, cmdline, 0, None, None,
-            ctypes.byref(si), ctypes.byref(pi),
-        )
-        err = ctypes.get_last_error()
     kernel32.CloseHandle(token)
     kernel32.CloseHandle(dup)
     if not ok:
@@ -741,30 +741,29 @@ def spawn_agent_in_session(session: int) -> PROCESS_INFORMATION | None:
 
 
 def run_launcher() -> int:
-    setup_logging("launcher")
+    setup_logging("launcher", RUNTIME_DIR)
     enable_privileges(
         ["SeTcbPrivilege", "SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege", "SeImpersonatePrivilege"]
     )
-    proc: PROCESS_INFORMATION | None = None
-    last_session = -1
-    log.info("启动器运行 pid=%s", os.getpid())
-    while True:
-        session = kernel32.WTSGetActiveConsoleSessionId()
-        if session == 0xFFFFFFFF:
-            time.sleep(3)
-            continue
-        alive = False
-        if proc is not None:
-            alive = kernel32.WaitForSingleObject(proc.hProcess, 0) == WAIT_TIMEOUT
-        if (not alive) or session != last_session:
-            if proc is not None and alive:
-                kernel32.TerminateProcess(proc.hProcess, 0)
-            if proc is not None:
+    proc = None
+    stop_path = RUNTIME_DIR / "stop.request"
+    try:
+        while True:
+            if proc is not None and kernel32.WaitForSingleObject(proc.hProcess, 0) != WAIT_TIMEOUT:
                 kernel32.CloseHandle(proc.hProcess)
                 kernel32.CloseHandle(proc.hThread)
-            proc = spawn_agent_in_session(session)
-            last_session = session
-        time.sleep(3)
+                proc = None
+            if proc is None:
+                if stop_path.exists():
+                    return 0
+                session = kernel32.WTSGetActiveConsoleSessionId()
+                if session != 0xFFFFFFFF:
+                    proc = spawn_agent_in_session(session)
+            time.sleep(1)
+    finally:
+        if proc is not None:
+            kernel32.CloseHandle(proc.hProcess)
+            kernel32.CloseHandle(proc.hThread)
 
 
 class MSG(ctypes.Structure):
@@ -790,31 +789,33 @@ def pump_messages() -> None:
         user32.DispatchMessageW(ctypes.byref(msg))
 
 
-def is_system() -> bool:
-    try:
-        import subprocess
-
-        out = subprocess.run(["whoami"], capture_output=True, text=True, errors="ignore").stdout
-        return "system" in out.lower() or "system32" in out.lower()
-    except Exception:  # noqa: BLE001
-        return False
+def current_session():
+    session = wt.DWORD()
+    if not kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return session.value
 
 
-def run_agent() -> int:
-    setup_logging("agent")
-    try:
-        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    except Exception:  # noqa: BLE001
-        pass
+def run_agent(test_mode=False) -> int:
+    test_dir = os.environ.get("UU_SCREENSAVER_DATA_DIR")
+    if test_mode and not test_dir:
+        raise SystemExit("测试模式需要设置独立的 UU_SCREENSAVER_DATA_DIR")
+    data_dir = Path(test_dir).resolve() if test_mode else SHARED_DIR
+    runtime_dir = data_dir / "runtime" if test_mode else RUNTIME_DIR
+    setup_logging("agent", runtime_dir)
+    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     register_overlay_class()
-    Agent().run()
+    session = current_session()
+    mutex = kernel32.CreateMutexW(None, False,
+                                  f"Local\\{APP_ID}Agent{'Test' if test_mode else ''}")
+    exists = ctypes.get_last_error() == 183
+    if not mutex:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not exists:
+            Agent(data_dir, runtime_dir, session, test_mode).run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        kernel32.CloseHandle(mutex)
     return 0
-
-
-if __name__ == "__main__":
-    if "--launcher" in sys.argv:
-        sys.exit(run_launcher())
-    elif "--agent" in sys.argv:
-        sys.exit(run_agent())
-    else:
-        print("agent.py 由主程序调用")

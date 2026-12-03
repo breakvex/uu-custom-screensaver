@@ -1,24 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""UU 自定义屏保助手
-
-原理：网易UU远程在开启“隐私屏保”时，会在被控端桌面上创建一个名为
-GameViewerPrivacyMonitorWindowClass 的置顶窗口。本工具监控该窗口，
-出现时用你选择的图片全屏覆盖它，并通过 SetWindowDisplayAffinity
-把覆盖层从屏幕捕获中排除，因此远控画面不受影响。
-
-请在被控端电脑（即需要显示屏保的那台电脑）上运行本工具。
-"""
+"""Settings panel and local preview for the UU privacy screensaver."""
 
 import ctypes
 import ctypes.wintypes as wt
-import json
+import base64
+import time
 import logging
 import os
 import subprocess
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+from storage import (APP_ID, MAX_EDGE, MAX_PIXELS, SHARED_DIR, clean_config, monitor_settings,
+                     read_bitmap, read_json, save_bitmap, write_json)
+
+# Dispatch background modes before importing Qt.
+if __name__ == "__main__":
+    if "--launcher" in sys.argv:
+        from agent import run_launcher
+        sys.exit(run_launcher())
+    if "--agent" in sys.argv:
+        from agent import run_agent
+        sys.exit(run_agent(test_mode="--test-mode" in sys.argv))
+
+from agent import RUNTIME_DIR, TEST_WINDOW_CLASS, current_session, get_monitors
 
 # ---------------------------------------------------------------- DPI 感知
 try:
@@ -46,6 +53,7 @@ from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
     QButtonGroup,
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -60,98 +68,90 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "UU 自定义屏保"
-APP_ID = "UUPrivacyScreensaver"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 _data_override = os.environ.get("UU_SCREENSAVER_DATA_DIR")
 CONFIG_DIR = (
     Path(_data_override)
     if _data_override
-    else Path(r"C:\ProgramData\UUPrivacyScreensaver")
+    else SHARED_DIR
 )
 CONFIG_PATH = CONFIG_DIR / "config.json"
 LOG_PATH = CONFIG_DIR / "app.log"
 LEGACY_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / APP_ID
 TASK_NAME = "UU自定义屏保守护"
 
-INSTALL_SCRIPT = r"""
+MANAGE_TASK_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
-$logDir = 'C:\ProgramData\UUPrivacyScreensaver'
-New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-$log = Join-Path $logDir 'install.log'
-function Write-Log($msg) { Add-Content -Path $log -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg) }
 $task = '__TASK__'
+$folder = Join-Path $env:ProgramFiles 'UU自定义屏保'
+$runtime = Join-Path $folder 'runtime'
+$protocol = Join-Path $runtime 'version-2'
+$stop = Join-Path $runtime 'stop.request'
+$exe = Join-Path $folder 'UU自定义屏保.exe'
+$src = '__EXE__'
+$uninstall = __UNINSTALL__
 try {
-    Write-Log '开始安装'
-    Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-    Get-CimInstance Win32_Process -Filter "Name='UU自定义屏保.exe'" -Property Name,ProcessId,ExecutablePath -ErrorAction SilentlyContinue |
-        Where-Object { $_.ExecutablePath -and $_.ExecutablePath -like 'C:\Program Files\UU自定义屏保\*' } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Start-Sleep -Milliseconds 1200
-    $src = '__EXE__'
-    $destDir = 'C:\Program Files\UU自定义屏保'
-    New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-    $dest = Join-Path $destDir 'UU自定义屏保.exe'
-    if ([IO.Path]::GetFullPath($src) -ne [IO.Path]::GetFullPath($dest)) {
-        for ($i = 0; $i -lt 3; $i++) {
-            try { Copy-Item -LiteralPath $src -Destination $dest -Force; break }
-            catch { Start-Sleep -Milliseconds 800; if ($i -eq 2) { throw } }
+    $existing = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    if ($existing -and (Test-Path -LiteralPath $protocol)) {
+        New-Item -ItemType File -Path $stop -Force | Out-Null
+        for ($i = 0; $i -lt 30; $i++) {
+            if ((Get-ScheduledTask -TaskName $task).State -ne 'Running') { break }
+            Start-Sleep -Milliseconds 500
+        }
+        if ((Get-ScheduledTask -TaskName $task).State -eq 'Running' -or
+            (Get-ChildItem -LiteralPath $runtime -Filter 'restore-*.json')) {
+            Remove-Item -LiteralPath $stop -ErrorAction SilentlyContinue
+            if ((Get-ScheduledTask -TaskName $task).State -ne 'Running') {
+                Start-ScheduledTask -TaskName $task
+            }
+            throw 'UU 窗口仍待恢复。关闭 UU 隐私屏保后重试。'
+        }
+    } elseif ($existing) {
+        Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+        Get-CimInstance Win32_Process -Filter "Name='UU自定义屏保.exe'" |
+            Where-Object { $_.ExecutablePath -eq $exe } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+    if ($uninstall) {
+        if ($existing) { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
+        Remove-Item -LiteralPath $exe -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stop -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $protocol -ErrorAction SilentlyContinue
+        Write-Host '守护组件已卸载。'
+        exit 0
+    }
+
+    New-Item -ItemType Directory -Force -Path $runtime | Out-Null
+    if ([IO.Path]::GetFullPath($src) -ne [IO.Path]::GetFullPath($exe)) {
+        for ($i = 0; $i -lt 6; $i++) {
+            try { Copy-Item -LiteralPath $src -Destination $exe -Force; break }
+            catch { if ($i -eq 5) { throw }; Start-Sleep -Milliseconds 500 }
         }
     }
-    Write-Log "已复制到 $dest"
-    $action = New-ScheduledTaskAction -Execute $dest -Argument '--launcher'
+    New-Item -ItemType File -Path $protocol -Force | Out-Null
+    Remove-Item -LiteralPath $stop -ErrorAction SilentlyContinue
+    $action = New-ScheduledTaskAction -Execute $exe -Argument '--launcher'
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-    Write-Log '计划任务已注册'
     Start-ScheduledTask -TaskName $task
-    Write-Log '计划任务已启动'
+    Write-Host '守护组件已安装。'
 } catch {
-    Write-Log ('失败: ' + $_.Exception.Message)
     Write-Host $_.Exception.Message -ForegroundColor Red
-    Start-Sleep -Seconds 6
+    Read-Host '按 Enter 关闭'
     exit 1
 }
 """
 
-UNINSTALL_SCRIPT = r"""
-$ErrorActionPreference = 'Continue'
-$task = '__TASK__'
-Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
-Get-CimInstance Win32_Process -Filter "Name='UU自定义屏保.exe'" -Property Name,ProcessId,ExecutablePath -ErrorAction SilentlyContinue |
-    Where-Object { $_.ExecutablePath -and $_.ExecutablePath -like 'C:\Program Files\UU自定义屏保\*' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Milliseconds 800
-Remove-Item 'C:\Program Files\UU自定义屏保' -Recurse -Force -ErrorAction SilentlyContinue
-"""
-
-# 实测 4.48 版 UU 使用的是 GameViewerPrivateWindowClass；
-# 旧版/某些分支使用 GameViewerPrivacyMonitorWindowClass，一并兼容。
-PRIVACY_WINDOW_CLASSES = (
-    "GameViewerPrivateWindowClass",
-    "GameViewerPrivacyMonitorWindowClass",
-)
-PRIVACY_WINDOW_TITLES = (
-    "GameViewerPrivateWindowName",
-    "GameViewerPrivacyMonitorWindowName",
-)
-
 IMAGE_FILTER = "图片 (*.jpg *.jpeg *.png *.webp *.bmp)"
 
-DEFAULT_CONFIG = {
-    "image": "",
-    "fit": "cover",  # cover / contain / stretch
-    "enabled": True,
-    "auto_start": False,
-}
 
 # ---------------------------------------------------------------- Win32 API
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
 
@@ -184,16 +184,10 @@ MOD_NOREPEAT = 0x4000
 WM_HOTKEY = 0x0312
 VK_S = 0x53
 HOTKEY_ID = 0xA11
-GWLP_HWNDPARENT = -8
-GWL_EXSTYLE = -20
 
 user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
 
-user32.EnumWindows.argtypes = [WNDENUMPROC, wt.LPARAM]
-user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
-user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
-user32.IsWindowVisible.argtypes = [wt.HWND]
+
 user32.SetWindowPos.argtypes = [
     wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint
 ]
@@ -236,42 +230,6 @@ def setup_logging() -> None:
         log.addHandler(stream)
 
 
-def window_class_name(hwnd) -> str:
-    buf = ctypes.create_unicode_buffer(256)
-    user32.GetClassNameW(hwnd, buf, 256)
-    return buf.value
-
-
-def window_title(hwnd) -> str:
-    buf = ctypes.create_unicode_buffer(256)
-    user32.GetWindowTextW(hwnd, buf, 256)
-    return buf.value
-
-
-def find_privacy_window() -> int:
-    """返回当前可见的 UU 隐私屏保窗口句柄，没有则返回 0。"""
-    found = []
-
-    def _cb(hwnd, _lparam):
-        try:
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            cls = window_class_name(hwnd)
-            if cls in PRIVACY_WINDOW_CLASSES:
-                found.append(hwnd)
-                return False
-            if window_title(hwnd) in PRIVACY_WINDOW_TITLES:
-                found.append(hwnd)
-                return False
-        except Exception:  # noqa: BLE001
-            pass
-        return True
-
-    callback = WNDENUMPROC(_cb)
-    user32.EnumWindows(callback, 0)
-    return int(found[0]) if found else 0
-
-
 def raise_topmost(hwnd: int) -> None:
     user32.SetWindowPos(
         wt.HWND(hwnd),
@@ -294,34 +252,81 @@ def exclude_from_capture(hwnd: int) -> bool:
     return bool(user32.SetWindowDisplayAffinity(wt.HWND(hwnd), WDA_MONITOR))
 
 
-def load_config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
+def normalize_image(path):
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    dimensions = reader.size()
+    if not dimensions.isValid():
+        raise ValueError("无法读取图片尺寸，请换一张图片")
+    width, height = dimensions.width(), dimensions.height()
+    if width <= 0 or height <= 0 or width * height > 100_000_000:
+        raise ValueError("图片尺寸超出支持范围")
+    scale = min(1, MAX_EDGE / max(width, height), (MAX_PIXELS / (width * height)) ** 0.5)
+    if scale < 1:
+        reader.setScaledSize(QSize(max(1, int(width * scale)), max(1, int(height * scale))))
+    image = reader.read()
+    if image.isNull():
+        raise ValueError("无法解码这张图片")
+    opaque = QImage(image.size(), QImage.Format_RGB32)
+    if opaque.isNull():
+        raise ValueError("无法分配图片缓存")
+    opaque.fill(QColor("black"))
+    with QPainter(opaque) as painter:
+        painter.drawImage(0, 0, image)
+    return save_bitmap(CONFIG_DIR, opaque.width(), opaque.height(), bytes(opaque.constBits()))
+
+
+def cached_pixmap(asset):
+    if not asset:
+        return QPixmap()
+    try:
+        width, height, pixels = read_bitmap(CONFIG_DIR, asset)
+        image = QImage(pixels, width, height, width * 4, QImage.Format_RGB32)
+        return QPixmap.fromImage(image)
+    except (OSError, ValueError) as exc:
+        log.warning("读取缓存失败：%s", exc)
+        return QPixmap()
+
+
+def installed_uu_version():
+    for name in ("ProgramFiles", "ProgramFiles(x86)"):
+        if name not in os.environ:
+            continue
+        executable = Path(os.environ[name]) / "Netease" / "GameViewer" / "bin" / "GameViewer.exe"
+        if not executable.is_file():
+            continue
+        version = ctypes.WinDLL("version", use_last_error=True)
+        size = version.GetFileVersionInfoSizeW(str(executable), None)
+        if not size:
+            continue
+        data = ctypes.create_string_buffer(size)
+        if not version.GetFileVersionInfoW(str(executable), 0, size, data):
+            continue
+        address, length = ctypes.c_void_p(), wt.UINT()
+        if version.VerQueryValueW(data, "\\", ctypes.byref(address), ctypes.byref(length)) and length.value >= 16:
+            fixed = ctypes.cast(address, ctypes.POINTER(wt.DWORD))
+            major_minor, build_rev = fixed[2:4]
+            return f"{major_minor >> 16}.{major_minor & 65535}.{build_rev >> 16}.{build_rev & 65535}"
+    return ""
+
+
+def load_config():
     try:
         legacy = LEGACY_DIR / "config.json"
-        if not CONFIG_PATH.exists() and legacy.exists() and not _data_override:
-            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            CONFIG_PATH.write_text(legacy.read_text(encoding="utf-8"), encoding="utf-8")
-        if CONFIG_PATH.exists():
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                for key in DEFAULT_CONFIG:
-                    if key in data:
-                        cfg[key] = data[key]
-    except Exception as exc:  # noqa: BLE001
-        log.warning("读取配置失败: %s", exc)
-    if cfg.get("fit") not in ("cover", "contain", "stretch"):
-        cfg["fit"] = "cover"
-    return cfg
-
-
-def save_config(cfg: dict) -> None:
-    try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(
-            json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except Exception as exc:  # noqa: BLE001
-        log.warning("保存配置失败: %s", exc)
+        source = legacy if not _data_override and not CONFIG_PATH.exists() and legacy.exists() else CONFIG_PATH
+        cfg = clean_config(read_json(source))
+        if cfg["image"] and not cfg["asset"]:
+            try:
+                cfg["asset"] = normalize_image(cfg["image"])
+                write_json(CONFIG_PATH, cfg)
+            except (OSError, ValueError) as exc:
+                log.warning("旧图片需要重新选择：%s", exc)
+        return cfg
+    except FileNotFoundError:
+        return clean_config({})
+    except (OSError, ValueError) as exc:
+        log.warning("读取配置失败：%s", exc)
+        return clean_config({})
 
 
 def application_command() -> str:
@@ -397,13 +402,6 @@ class OverlayWindow(QWidget):
             self._click_cb()
         super().mousePressEvent(event)
 
-    def set_content(self, pixmap: QPixmap, fit: str) -> None:
-        self._pixmap = pixmap
-        self._fit = fit
-        self._scaled = None
-        self._scaled_key = None
-        self.update()
-
     def show_on_screen(self, screen) -> None:
         self.setGeometry(screen.geometry())
         self.show()
@@ -411,22 +409,6 @@ class OverlayWindow(QWidget):
         self._affinity_ok = exclude_from_capture(hwnd)
         raise_topmost(hwnd)
         self.raise_()
-
-    def keep_topmost(self) -> None:
-        if self.isVisible():
-            raise_topmost(int(self.winId()))
-
-    def set_owner(self, owner: int) -> None:
-        """把 UU 隐私窗口设为覆盖层的所有者。
-
-        被拥有的窗口永远位于所有者之上，可以避免 UU 反复把它的窗口抬到最前。
-        """
-        try:
-            user32.SetWindowLongPtrW(
-                wt.HWND(int(self.winId())), GWLP_HWNDPARENT, ctypes.c_ssize_t(owner)
-            )
-        except Exception:  # noqa: BLE001
-            pass
 
     def _scaled_for(self, target: QSize) -> QPixmap:
         dpr = self.devicePixelRatioF()
@@ -468,118 +450,55 @@ class OverlayWindow(QWidget):
 
 
 # ---------------------------------------------------------------- 监控器
-class PrivacyWatcher(QObject):
-    stateChanged = Signal(bool)
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.detected = False
-        self.hwnd = 0
-        self.timer = QTimer(self)
-        self.timer.setInterval(400)
-        self.timer.timeout.connect(self.poll)
-
-    def start(self) -> None:
-        self.timer.start()
-
-    def poll(self) -> None:
-        hwnd = find_privacy_window()
-        detected = bool(hwnd)
-        changed = detected != self.detected
-        hwnd_changed = detected and hwnd != self.hwnd
-        self.detected = detected
-        self.hwnd = hwnd
-        if changed:
-            cls = window_class_name(hwnd) if hwnd else "-"
-            log.info(
-                "隐私屏保窗口: %s (class=%s)", "出现" if detected else "消失", cls
-            )
-            self.stateChanged.emit(detected)
-        elif hwnd_changed:
-            # 窗口被重建：重新绑定所有者
-            self.stateChanged.emit(True)
-
-
 class OverlayManager(QObject):
-    def __init__(self) -> None:
+    def __init__(self):
         super().__init__()
-        self.pixmap = QPixmap()
-        self.fit = "cover"
-        self.windows: list[OverlayWindow] = []
+        self.windows = []
         self.visible = False
-        self.owner = 0
+        self.cfg = clean_config({})
+        self.target = ""
+        self.clickable = False
         self.on_click = None
         app = QGuiApplication.instance()
-        app.screenAdded.connect(lambda _s: self._rebuild() if self.visible else None)
-        app.screenRemoved.connect(lambda _s: self._rebuild() if self.visible else None)
-        self._top_timer = QTimer(self)
-        self._top_timer.setInterval(500)
-        self._top_timer.timeout.connect(self._keep_topmost)
+        app.screenAdded.connect(self.refresh)
+        app.screenRemoved.connect(self.refresh)
 
-    def set_owner(self, hwnd: int) -> None:
-        self.owner = int(hwnd or 0)
-        for window in self.windows:
-            window.set_owner(self.owner)
-
-    def set_clickable(self, on: bool) -> None:
-        for window in self.windows:
-            window.set_clickable(on)
-
-    def set_image(self, path: str, fit: str) -> None:
-        pixmap = QPixmap()
-        if path and Path(path).exists():
-            pixmap = QPixmap(path)
-        self.pixmap = pixmap
-        self.fit = fit
-        for window in self.windows:
-            window.set_content(pixmap, fit)
-
-    def show_all(self) -> None:
+    def show_all(self, cfg, target="", clickable=False):
+        self.cfg, self.target, self.clickable = cfg, target, clickable
         self.visible = True
-        self._rebuild()
-        self._top_timer.start()
+        self.refresh()
 
-    def hide_all(self) -> None:
+    def hide_all(self):
         self.visible = False
-        self._top_timer.stop()
-        for window in self.windows:
-            try:
-                window.hide()
-                window.close()
-                window.deleteLater()
-            except Exception:  # noqa: BLE001
-                pass
-        self.windows.clear()
+        self.refresh()
 
-    def refresh(self) -> None:
-        if self.visible:
-            self._rebuild()
-
-    def _rebuild(self) -> None:
+    def refresh(self, _screen=None):
         for window in self.windows:
-            try:
-                window.hide()
-                window.close()
-                window.deleteLater()
-            except Exception:  # noqa: BLE001
-                pass
+            window.close()
+            window.deleteLater()
         self.windows.clear()
         if not self.visible:
             return
+        try:
+            by_position = {monitor.rect[:2]: monitor.name for monitor in get_monitors()}
+        except RuntimeError:
+            by_position = {}
+        pixmaps = {}
         for screen in QGuiApplication.screens():
-            window = OverlayWindow(self.pixmap, self.fit)
-            window.set_click_handler(self.on_click)
+            origin = screen.geometry().topLeft()
+            monitor = by_position.get((origin.x(), origin.y()), "")
+            if self.target and self.target != monitor:
+                continue
+            asset, fit = monitor_settings(self.cfg, monitor)
+            if asset not in pixmaps:
+                pixmaps[asset] = cached_pixmap(asset)
+            if pixmaps[asset].isNull():
+                continue
+            window = OverlayWindow(pixmaps[asset], fit)
+            window.set_click_handler(self.on_click if self.clickable else None)
+            window.set_clickable(self.clickable)
             window.show_on_screen(screen)
-            window.set_owner(self.owner)
-            window.keep_topmost()
             self.windows.append(window)
-        log.info("覆盖 %d 个屏幕", len(self.windows))
-
-    def _keep_topmost(self) -> None:
-        for window in self.windows:
-            if self.owner:
-                window.set_owner(self.owner)
-            window.keep_topmost()
 
 
 # ---------------------------------------------------------------- 界面组件
@@ -598,9 +517,9 @@ class ImageDropArea(QFrame):
         self._hover = False
         self._file_name = ""
 
-    def set_image(self, path: str) -> None:
-        self._pixmap = QPixmap(path) if path and Path(path).exists() else QPixmap()
-        self._file_name = Path(path).name if path else ""
+    def set_image(self, pixmap, name):
+        self._pixmap = pixmap
+        self._file_name = name
         self.update()
 
     def has_image(self) -> bool:
@@ -774,14 +693,14 @@ def make_app_icon(size: int = 256) -> QIcon:
 
 # ---------------------------------------------------------------- 主窗口
 class MainWindow(QWidget):
-    def __init__(self, cfg: dict, overlays: OverlayManager, watcher: PrivacyWatcher):
+    def __init__(self, cfg: dict, overlays: OverlayManager):
         super().__init__(None)
         self.cfg = cfg
         self.overlays = overlays
-        self.watcher = watcher
         self.previewing = False
         self.manual_on = False
         self.quitting = False
+        self.uu_version = installed_uu_version()
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(make_app_icon())
@@ -801,9 +720,14 @@ class MainWindow(QWidget):
 
         self.overlays.on_click = self._exit_preview
 
-        self.watcher.stateChanged.connect(self._on_privacy_state)
 
         self.tray = self._build_tray()
+        app = QGuiApplication.instance()
+        app.screenAdded.connect(self._load_monitors)
+        app.screenRemoved.connect(self._load_monitors)
+        self.status_timer = QTimer(self)
+        self.status_timer.timeout.connect(self._refresh_status)
+        self.status_timer.start(1000)
 
     # ------------------------------ UI
     def _build_ui(self) -> None:
@@ -841,6 +765,15 @@ class MainWindow(QWidget):
         left_title = QLabel("屏保图片")
         left_title.setObjectName("CardTitle")
         left_layout.addWidget(left_title)
+        selector_row = QHBoxLayout()
+        self.monitor_selector = QComboBox()
+        self.monitor_selector.setAccessibleName("选择显示器")
+        self.monitor_selector.currentIndexChanged.connect(self._load_image_selection)
+        selector_row.addWidget(self.monitor_selector, 1)
+        self.reset_monitor_btn = QPushButton("使用默认")
+        self.reset_monitor_btn.clicked.connect(self.reset_monitor)
+        selector_row.addWidget(self.reset_monitor_btn)
+        left_layout.addLayout(selector_row)
         self.drop_area = ImageDropArea()
         self.drop_area.clicked.connect(self.choose_image)
         self.drop_area.fileDropped.connect(self.set_image)
@@ -916,9 +849,9 @@ class MainWindow(QWidget):
         tip_title.setObjectName("CardTitle")
         tip_layout.addWidget(tip_title)
         tip = QLabel(
-            "请在被控端电脑上保持本工具运行。\n"
-            "工具只覆盖本机屏幕，不会出现在远控画面里。\n"
-            "快捷键 Ctrl+Alt+S 可手动显示 / 隐藏。"
+            "在被控端安装守护组件。\n"
+            "选择一块显示器可以单独选图和预览。\n"
+            "Ctrl+Alt+S 手动显示或隐藏。"
         )
         tip.setObjectName("Hint")
         tip.setWordWrap(True)
@@ -932,8 +865,8 @@ class MainWindow(QWidget):
         footer = QHBoxLayout()
         self.footer_hint = QLabel("")
         self.footer_hint.setObjectName("Hint")
-        footer.addWidget(self.footer_hint)
-        footer.addStretch(1)
+        self.footer_hint.setWordWrap(True)
+        footer.addWidget(self.footer_hint, 1)
         self.black_btn = QPushButton("纯黑背景")
         self.black_btn.setObjectName("Secondary")
         self.black_btn.setCursor(Qt.PointingHandCursor)
@@ -980,155 +913,183 @@ class MainWindow(QWidget):
         tray.show()
         return tray
 
-    def _load_into_ui(self) -> None:
-        self.drop_area.set_image(self.cfg.get("image", ""))
-        self.fit_buttons[self.cfg.get("fit", "cover")].setChecked(True)
+    def _load_into_ui(self):
+        self._load_monitors()
         self.enable_box.blockSignals(True)
-        self.enable_box.setChecked(bool(self.cfg.get("enabled", True)))
+        self.enable_box.setChecked(self.cfg["enabled"])
         self.enable_box.blockSignals(False)
         self.autostart_box.blockSignals(True)
         self.autostart_box.setChecked(auto_start_enabled())
         self.autostart_box.blockSignals(False)
-        self._service_installed = False
+        runtime = CONFIG_DIR / "runtime" if _data_override else RUNTIME_DIR
+        self.status_path = runtime / f"status-{current_session()}.json"
         self.refresh_service_status()
         self._refresh_status()
-        self._update_footer()
 
-    # ------------------------------ 行为
-    def choose_image(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "选择屏保图片", str(Path.home()), IMAGE_FILTER
-        )
+    def _load_monitors(self, _screen=None):
+        selected = self.monitor_selector.currentData()
+        try:
+            monitors = get_monitors()
+        except RuntimeError:
+            monitors = []
+        self.monitor_selector.blockSignals(True)
+        self.monitor_selector.clear()
+        self.monitor_selector.addItem("默认 · 所有未单独设置的屏幕", "")
+        for monitor in monitors:
+            left, top, right, bottom = monitor.rect
+            name = monitor.name.rsplit("\\", 1)[-1]
+            self.monitor_selector.addItem(f"{name}  {right - left} × {bottom - top}", monitor.name)
+        self.monitor_selector.setCurrentIndex(max(0, self.monitor_selector.findData(selected)))
+        self.monitor_selector.blockSignals(False)
+        self._load_image_selection()
+
+    def _load_image_selection(self, _index=None):
+        monitor = self.monitor_selector.currentData() or ""
+        override = self.cfg["monitors"].get(monitor)
+        entry = override or self.cfg
+        asset, fit = monitor_settings(self.cfg, monitor)
+        self.drop_area.set_image(cached_pixmap(asset), entry["image"])
+        self.fit_buttons[fit].setChecked(True)
+        self.reset_monitor_btn.setEnabled(bool(override))
+        self.image_hint.setText("此显示器使用默认图片" if monitor and not override else "可以将图片拖到这里")
+
+    def _update_config(self, config):
+        try:
+            write_json(CONFIG_PATH, config)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, APP_NAME, f"设置保存失败：{exc}")
+            return False
+        self.cfg = config
+        return True
+
+    def _set_selection(self, **changes):
+        cfg = clean_config(self.cfg)
+        monitor = self.monitor_selector.currentData() or ""
+        entry = {key: (cfg["monitors"].get(monitor) or cfg)[key] for key in ("image", "asset", "fit")}
+        entry.update(changes)
+        if monitor:
+            cfg["monitors"][monitor] = entry
+        else:
+            cfg.update(entry)
+        self._update_config(cfg)
+        self._load_image_selection()
+        self._apply_visibility()
+        self._refresh_status()
+
+    def reset_monitor(self):
+        cfg = clean_config(self.cfg)
+        cfg["monitors"].pop(self.monitor_selector.currentData(), None)
+        self._update_config(cfg)
+        self._load_image_selection()
+        self._apply_visibility()
+
+    def choose_image(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择屏保图片", str(Path.home()), IMAGE_FILTER)
         if path:
             self.set_image(path)
 
-    def use_black_preset(self) -> None:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        target = CONFIG_DIR / "black.png"
-        if not target.exists():
-            image = QImage(256, 256, QImage.Format_RGB32)
-            image.fill(QColor(0, 0, 0))
-            image.save(str(target), "PNG")
-        self.set_image(str(target))
-
-    def set_image(self, path: str) -> None:
-        reader = QImageReader(path)
-        reader.setAutoTransform(True)
-        image = reader.read()
-        if image.isNull():
-            QMessageBox.warning(self, APP_NAME, "这张图片无法读取，请换一张试试。")
+    def use_black_preset(self):
+        try:
+            asset = save_bitmap(CONFIG_DIR, 1, 1, bytes((0, 0, 0, 255)))
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, APP_NAME, f"无法保存纯黑背景：{exc}")
             return
-        self.cfg["image"] = path
-        save_config(self.cfg)
-        self.drop_area.set_image(path)
-        self.overlays.set_image(path, self.cfg["fit"])
+        self._set_selection(image="纯黑背景", asset=asset)
+
+    def set_image(self, path):
+        try:
+            asset = normalize_image(path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+            return
+        self._set_selection(image=Path(path).name, asset=asset)
+
+    def set_fit(self, key):
+        self._set_selection(fit=key)
+
+    def set_enabled(self, enabled):
+        if not self._update_config({**self.cfg, "enabled": bool(enabled)}):
+            self.enable_box.blockSignals(True)
+            self.enable_box.setChecked(self.cfg["enabled"])
+            self.enable_box.blockSignals(False)
         self._refresh_status()
-        self._update_footer()
-        if self.overlays.visible:
-            self.overlays.refresh()
 
-    def set_fit(self, key: str) -> None:
-        self.cfg["fit"] = key
-        save_config(self.cfg)
-        self.fit_buttons[key].setChecked(True)
-        self.overlays.set_image(self.cfg.get("image", ""), key)
-        if self.overlays.visible:
-            self.overlays.refresh()
-
-    def set_enabled(self, enabled: bool) -> None:
-        self.cfg["enabled"] = bool(enabled)
-        save_config(self.cfg)
-        self._refresh_status()
-        self._apply_visibility()
-        self._update_footer()
-
-    def toggle_enabled(self) -> None:
+    def toggle_enabled(self):
         self.enable_box.setChecked(not self.enable_box.isChecked())
 
-    def set_auto_start(self, enabled: bool) -> None:
-        ok = apply_auto_start(bool(enabled))
-        if not ok:
+    def set_auto_start(self, enabled):
+        if not apply_auto_start(bool(enabled)):
             self.autostart_box.blockSignals(True)
             self.autostart_box.setChecked(auto_start_enabled())
             self.autostart_box.blockSignals(False)
             QMessageBox.warning(self, APP_NAME, "设置开机启动失败，请检查系统权限。")
             return
-        self.cfg["auto_start"] = bool(enabled)
-        save_config(self.cfg)
+        self._update_config({**self.cfg, "auto_start": bool(enabled)})
 
-    def preview(self) -> None:
-        if not self.drop_area.has_image():
-            QMessageBox.information(self, APP_NAME, "先选一张图片，再预览效果吧～")
-            self.choose_image()
+    def preview(self):
+        if self.monitor_selector.currentData() and not self.drop_area.has_image():
+            QMessageBox.information(self, APP_NAME, "请先给这块显示器设置图片。")
             return
         self.previewing = True
-        self._refresh_status()
         self._apply_visibility()
-
-    def _exit_preview(self) -> None:
-        if not self.previewing:
-            return
-        self.previewing = False
+        if not self.overlays.windows:
+            self._exit_preview()
+            QMessageBox.information(self, APP_NAME, "当前没有可预览的图片。")
         self._refresh_status()
-        self._apply_visibility()
 
-    def toggle_manual(self) -> None:
-        if not self.drop_area.has_image():
-            return
+    def _exit_preview(self):
+        if self.previewing:
+            self.previewing = False
+            self._apply_visibility()
+            self._refresh_status()
+
+    def toggle_manual(self):
         self.manual_on = not self.manual_on
-        self._refresh_status()
         self._apply_visibility()
-
-    def _on_privacy_state(self, _detected: bool) -> None:
+        if self.manual_on and not self.overlays.windows and not self.previewing:
+            self.manual_on = False
+            self.overlays.hide_all()
         self._refresh_status()
-        self._apply_visibility()
 
-    def _should_show(self) -> bool:
-        if not self.cfg.get("enabled", True):
-            return False
-        if not self.drop_area.has_image():
-            return False
-        # 守护组件（SYSTEM）已安装时，自动替换交给 SYSTEM 代理处理，
-        # 主程序不再创建覆盖层，避免抢焦点/冲突。手动预览仍可用。
-        if self._service_installed and not (self.manual_on or self.previewing):
-            return False
-        return bool(self.watcher.detected or self.manual_on or self.previewing)
-
-    def _apply_visibility(self) -> None:
-        if self._should_show():
-            self.overlays.set_owner(
-                self.watcher.hwnd if self.watcher.detected else 0
-            )
-            if not self.overlays.visible:
-                self.overlays.set_image(self.cfg.get("image", ""), self.cfg.get("fit", "cover"))
-                self.overlays.show_all()
-            # 预览模式下覆盖层可点击，点一下就退出
-            self.overlays.set_clickable(self.previewing)
+    def _apply_visibility(self):
+        if self.previewing:
+            self.overlays.show_all(self.cfg, self.monitor_selector.currentData() or "", clickable=True)
+        elif self.manual_on:
+            self.overlays.show_all(self.cfg)
         else:
-            if self.overlays.visible:
-                self.overlays.hide_all()
+            self.overlays.hide_all()
 
-    def _refresh_status(self) -> None:
-        if self.manual_on:
-            self.status_pill.set_state("preview", "手动显示中")
-        elif self.previewing:
-            self.status_pill.set_state("preview", "预览中（点击屏幕退出）")
-        elif not self.cfg.get("enabled", True):
-            self.status_pill.set_state("paused", "已暂停")
-        elif self.watcher.detected and not self.drop_area.has_image():
-            self.status_pill.set_state("paused", "检测到屏保，请先选图片")
-        elif self.watcher.detected:
-            self.status_pill.set_state("active", "已替换隐私屏保")
+    def _refresh_status(self):
+        detail = ""
+        if self.previewing:
+            style, label = "preview", "预览中（点击屏幕退出）"
+        elif self.manual_on:
+            style, label = "preview", "手动显示中"
         else:
-            self.status_pill.set_state("idle", "等待隐私屏保…")
-
-    def _update_footer(self) -> None:
-        if not self.drop_area.has_image():
-            self.footer_hint.setText("还没有选择图片")
-        elif not self.cfg.get("enabled", True):
-            self.footer_hint.setText("自动替换已暂停，UU 将显示默认屏保")
-        else:
-            self.footer_hint.setText("正在守护：UU 隐私屏保出现时自动替换")
+            try:
+                status = read_json(self.status_path)
+                if time.time() - status.get("updated", 0) > 7:
+                    status = {}
+            except (OSError, ValueError, TypeError):
+                status = {}
+            state = status.get("state")
+            detail = status.get("detail", "")
+            if state == "restoring":
+                style, label = "paused", "正在恢复 UU 屏保"
+            elif state == "error":
+                style, label = "paused", "替换失败"
+            elif state == "active":
+                style, label = "active", "已替换隐私屏保"
+            elif state == "paused":
+                style, label = "paused", "已暂停"
+            elif state == "waiting":
+                style, label = "idle", "等待 UU 隐私屏保"
+            elif self._service_installed:
+                style, label = "paused", "守护代理未运行"
+            else:
+                style, label = "idle", "等待安装守护组件"
+        self.status_pill.set_state(style, label)
+        self.footer_hint.setText(detail or (f"UU 远程 {self.uu_version}" if self.uu_version else " "))
 
     # ------------------------------ 守护组件
     def _task_installed(self) -> bool:
@@ -1153,55 +1114,36 @@ class MainWindow(QWidget):
         self._service_installed = installed
         if installed:
             self.service_label.setText("守护组件：已安装（SYSTEM 权限）")
-            self.service_btn.setText("卸载")
+            self.service_btn.setText("卸载" if (RUNTIME_DIR / "version-2").exists() else "更新")
         else:
             self.service_label.setText("守护组件：未安装，无法覆盖 UU 自带屏保")
             self.service_btn.setText("安装")
 
-    def toggle_service(self) -> None:
-        if self._service_installed:
-            self.uninstall_service()
-        else:
-            self.install_service()
+    def toggle_service(self):
+        current = (RUNTIME_DIR / "version-2").exists()
+        if self._service_installed and not current:
+            answer = QMessageBox.question(self, APP_NAME, "请先关闭旧版正在使用的 UU 隐私屏保。现在更新守护组件？")
+            if answer != QMessageBox.Yes:
+                return
+        self._run_elevated(self._service_installed and current)
 
-    def _run_elevated(self, script: str) -> bool:
+    def _run_elevated(self, uninstall):
         if not getattr(sys, "frozen", False):
-            QMessageBox.information(
-                self, APP_NAME, "请使用打包后的 exe 来安装守护组件。"
-            )
-            return False
-        script_path = Path(os.environ.get("TEMP", str(Path.home()))) / "uu_saver_task.ps1"
-        script_path.write_text(script, encoding="utf-8-sig")
-        args = f'-NoProfile -ExecutionPolicy Bypass -File "{script_path}"'
-        rc = ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", "powershell.exe", args, None, 1
-        )
-        if rc <= 32:
-            QMessageBox.warning(
-                self, APP_NAME, f"无法启动管理员 PowerShell（代码 {rc}），安装已取消。"
-            )
-            return False
-        QTimer.singleShot(5000, self.refresh_service_status)
-        QTimer.singleShot(12000, self.refresh_service_status)
-        return True
-
-    def install_service(self) -> None:
-        script = INSTALL_SCRIPT.replace("__EXE__", str(Path(sys.executable))).replace(
-            "__TASK__", TASK_NAME
-        )
-        if self._run_elevated(script):
-            QMessageBox.information(
-                self,
-                APP_NAME,
-                "已发起安装，请在 UAC 弹窗点「是」。\n安装完成后被控时会自动显示你的图片。",
-            )
-
-    def uninstall_service(self) -> None:
-        script = UNINSTALL_SCRIPT.replace("__TASK__", TASK_NAME)
-        if self._run_elevated(script):
-            QMessageBox.information(
-                self, APP_NAME, "已发起卸载，请在 UAC 弹窗点「是」。"
-            )
+            QMessageBox.information(self, APP_NAME, "请使用打包后的 exe 管理守护组件。")
+            return
+        script = MANAGE_TASK_SCRIPT.replace("__EXE__", str(Path(sys.executable)).replace("'", "''"))
+        script = script.replace("__TASK__", TASK_NAME).replace("__UNINSTALL__", "$true" if uninstall else "$false")
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        args = f"-NoProfile -EncodedCommand {encoded}"
+        shell_execute = ctypes.windll.shell32.ShellExecuteW
+        shell_execute.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, ctypes.c_int]
+        shell_execute.restype = ctypes.c_ssize_t
+        result = shell_execute(None, "runas", "powershell.exe", args, None, 1)
+        if result <= 32:
+            QMessageBox.warning(self, APP_NAME, f"无法启动管理员 PowerShell（代码 {result}）")
+            return
+        for delay in (3000, 8000, 16000):
+            QTimer.singleShot(delay, self.refresh_service_status)
 
     # ------------------------------ 窗口 / 托盘
     def showEvent(self, event) -> None:  # noqa: N802
@@ -1317,21 +1259,22 @@ QMenu::item:selected { background: #262C3D; }
 
 # ---------------------------------------------------------------- 测试窗口
 def run_fake_privacy_window(seconds: int = 20) -> int:
-    """创建与 UU 隐私屏保同名的测试窗口，用于本地验证（--test-window）。"""
+    """创建只能被测试代理识别的窗口。"""
     global _FAKE_WNDPROC
+    app = QApplication.instance() or QApplication([])
     _FAKE_WNDPROC = WNDPROC(
         lambda hwnd, msg, wp, lp: user32.DefWindowProcW(hwnd, msg, wp, lp)
     )
     wc = WNDCLASSW()
     wc.lpfnWndProc = _FAKE_WNDPROC
     wc.hInstance = kernel32.GetModuleHandleW(None)
-    wc.lpszClassName = PRIVACY_WINDOW_CLASSES[0]
+    wc.lpszClassName = TEST_WINDOW_CLASS
     wc.hbrBackground = ctypes.c_void_p(6)  # BLACK_BRUSH
     user32.RegisterClassW(ctypes.byref(wc))
     hwnd = user32.CreateWindowExW(
         ctypes.c_ulong(0x00000008),  # WS_EX_TOPMOST
-        PRIVACY_WINDOW_CLASSES[0],
-        PRIVACY_WINDOW_TITLES[0],
+        TEST_WINDOW_CLASS,
+        "UU 屏保测试窗口",
         ctypes.c_ulong(0x80000000),  # WS_POPUP
         80,
         80,
@@ -1342,8 +1285,9 @@ def run_fake_privacy_window(seconds: int = 20) -> int:
         wc.hInstance,
         None,
     )
+    if not hwnd:
+        raise ctypes.WinError(ctypes.get_last_error())
     user32.ShowWindow(wt.HWND(hwnd), 5)
-    app = QApplication.instance() or QApplication([])
     # 模拟 UU 反复把自己的窗口抬到最前，用于验证覆盖层层级
     reassert = QTimer()
     reassert.setInterval(50)
@@ -1363,15 +1307,6 @@ def main() -> int:
 
     argv = sys.argv[1:]
     silent = "--silent" in argv
-
-    if "--launcher" in argv:
-        from agent import run_launcher
-
-        return run_launcher()
-    if "--agent" in argv:
-        from agent import run_agent
-
-        return run_agent()
 
     if "--test-window" in argv:
         seconds = 20
@@ -1394,15 +1329,11 @@ def main() -> int:
 
     cfg = load_config()
 
-    watcher = PrivacyWatcher()
     overlays = OverlayManager()
-    overlays.set_image(cfg.get("image", ""), cfg.get("fit", "cover"))
-
-    window = MainWindow(cfg, overlays, watcher)
+    window = MainWindow(cfg, overlays)
     window.setObjectName("MainWindow")
     if not silent:
         window.show()
-    watcher.start()
 
     # 全局快捷键 Ctrl+Alt+S：手动显示 / 隐藏
     hwnd = int(window.winId())
@@ -1413,7 +1344,7 @@ def main() -> int:
     else:
         log.warning("快捷键注册失败")
 
-    log.info("启动完成 silent=%s image=%s", silent, cfg.get("image", ""))
+    log.info("启动完成 silent=%s", silent)
     return app.exec()
 
 

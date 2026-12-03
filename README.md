@@ -1,83 +1,51 @@
 # UU 自定义屏保
 
-把网易UU远程的「隐私屏保」换成你自己选的图片。不修改 UU 的任何安装文件，也不需要会员。
+在网易 UU 远程的 Windows 被控端运行。开启 UU 普通隐私屏保时，现场显示器可以显示自定义图片，远端通过支持 Windows 捕获排除的路径继续看到桌面。
 
-## 快速使用
+## 使用方法
 
-1. 把 `dist\UU自定义屏保.exe` 复制到**被控端电脑**（也就是远程控制时、需要显示屏保的那台电脑）。
-2. 双击运行，点「选择图片」，选一张你喜欢的图（建议 1920×1080 以上）。
-3. 选择显示方式（填满裁切 / 完整显示 / 拉伸铺满），保持「自动替换隐私屏保」开启。
-4. **点「安装」安装守护组件**，在 UAC 弹窗点「是」（只需一次，详见下文）。
-5. 关掉窗口即可，程序会缩到托盘继续守护。
+1. 在被控端运行 `dist\UU自定义屏保.exe`。
+2. 在「默认」配置里选择、拖入图片或点「纯黑背景」，再选择裁切、完整显示或拉伸。选择具体显示器后，可以单独设置图片和显示方式。点「使用默认」可以取消该屏幕的单独设置。
+3. 点「预览」查看所选屏幕。选择「默认」时会按各屏幕当前配置一起预览，点击覆盖窗口退出。也可用 `Ctrl+Alt+S` 手动显示或隐藏。
+4. 点「安装」并确认 UAC。随后开启 UU 的普通隐私屏保，面板会显示等待、生效、暂停或失败原因。退出面板后，计划任务仍负责自动替换。
+5. 在面板或托盘中暂停替换，或在面板里卸载守护组件。升级原版守护组件前，先关闭 UU 隐私屏保。
 
-UU远程开启隐私屏保时，本机会自动显示你的图片；关闭隐私屏保后自动恢复。
+首次打开新面板时，如果能读取旧版配置和原图，就会生成缓存。之后可以移动或删除原图。素材和配置保存在 `C:\ProgramData\UUPrivacyScreensaver`。屏幕设置使用 Windows 显示设备名，Windows 重新编号后可以在面板中调整。
 
-## 守护组件（SYSTEM）
+## 守护与恢复
 
-UU远程 4.48 起，隐私屏保窗口 `GameViewerPrivateWindowClass` 由 SYSTEM 权限的
-`GameViewerServer.exe` 创建。普通权限程序创建的窗口无法压过它（所有跨进程窗口操作
-都会返回 `ERROR_ACCESS_DENIED`），所以需要一个以 SYSTEM 身份运行的守护组件：
+计划任务以 SYSTEM 启动守护程序，并在活动控制台用户的桌面启动代理。代理核对隐私窗口的类名或标题与所属进程，当前接受 Program Files 下的 `GameViewerServer.exe` 和 `GameViewer.exe`。模拟窗口由单独的测试代理识别。
 
-- 安装时创建一个开机启动的计划任务（名称「UU自定义屏保守护」），把 exe 复制到
-  `C:\Program Files\UU自定义屏保\`，并以 `--launcher` 参数运行；
-- 启动器把代理进程投放到当前登录用户的桌面会话，代理检测到隐私窗口后创建全屏
-  覆盖层；
-- UU 的隐私窗口运行在更高的 z-band（UIAccess 层级，band 2），普通/SYSTEM 进程都无法
-  通过置顶或 owner 覆盖它，因此代理会把 UU 的隐私窗口**移出屏幕**，再由覆盖层显示
-  你的图片；
-- 覆盖层设置 `WDA_EXCLUDEFROMCAPTURE` 且完全鼠标穿透，因此**远控画面里仍然是正常桌面**，
-  手机端的鼠标操作也不受影响；
-- UU 隐私屏保关闭后，代理撤下覆盖层，UU 的窗口会在下次开启时正常出现。
+所有显示器的覆盖窗口绘制成功、通过捕获排除回读后，代理才记录 UU 窗口的身份和原坐标，再移走原窗口。暂停、卸载或替换失败时，先恢复 UU 窗口再撤下覆盖层。若代理进程异常退出，恢复记录会在同一桌面会话内由重新启动的代理处理，退出到重启之间可能短暂露出桌面。
 
-面板上的「卸载」会停止并删除计划任务、结束代理进程并清理安装目录。
+普通权限面板负责图片解码和尺寸归一化。SYSTEM 代理读取经过尺寸、长度和校验和检查的固定像素格式。恢复记录、状态及日志保存在 `C:\Program Files\UU自定义屏保\runtime`。
 
-## 工作原理
+自动替换需要 Windows 10 2004 或更新版本，并依赖 DWM 和远控软件的捕获路径。UU 增强隐私模式可能在另一桌面运行。
 
-UU远程开启隐私屏保时，被控端桌面上会出现一个名为 `GameViewerPrivateWindowClass`
-（旧版本为 `GameViewerPrivacyMonitorWindowClass`）的置顶窗口。安装守护组件后，由
-SYSTEM 权限的代理负责检测和覆盖：
+## 源码与打包
 
-- 出现时，在所有显示器上创建置顶覆盖窗口并渲染你选的图片；
-- 把 UU 的隐私窗口移出屏幕（该窗口在更高的 z-band，无法靠层级覆盖）；
-- 窗口消失后立即撤下覆盖层。
-
-## 小贴士与限制
-
-- 在被控端电脑上保持本工具运行（可勾选「开机自动启动」）。
-- 快捷键 `Ctrl+Alt+S`：手动显示 / 隐藏覆盖，方便验证。
-- 托盘菜单：打开面板、预览（点屏幕退出）、暂停 / 启用替换、退出。
-- 配置保存在 `C:\ProgramData\UUPrivacyScreensaver\config.json`（旧版
-  `%APPDATA%\UUPrivacyScreensaver\` 会自动迁移）。
-- 守护组件的日志在 `C:\ProgramData\UUPrivacyScreensaver\agent.log` / `launcher.log`。
-- 需要 Windows 10 2004 及以上系统，`WDA_EXCLUDEFROMCAPTURE` 才能保证远控画面不受影响；
-  老系统会退化为「捕获时显示黑块」。
-- 如果 UU 使用「增强隐私 / 安全桌面」模式，覆盖层可能盖不上去；普通隐私屏保不受影响。
-- UU 客户端升级后如果窗口类名发生变化，需要同步更新检测逻辑。
-
-## 从源码运行 / 重新打包
+在 Windows 上使用 Python 3.14 和 PowerShell 7。
 
 ```powershell
-# 直接运行
-py -3.14 -m venv .venv
-.\.venv\Scripts\python -m pip install PySide6 Pillow
+python -m venv .venv
+.\.venv\Scripts\python -m pip install PySide6
 .\.venv\Scripts\python app.py
-
-# 一键打包
-powershell -ExecutionPolicy Bypass -File build.ps1
+.\build.ps1
+.\.venv\Scripts\python -m unittest -v
 ```
 
-## 本地验证模式
+## 本地验证
 
-没有 UU 会话时，可以创建一个同名的测试窗口来验证覆盖效果：
+从同一仓库目录在三个 PowerShell 窗口执行以下设置。用独立目录保存一次性配置。
 
 ```powershell
+$env:UU_SCREENSAVER_DATA_DIR = Join-Path $PWD '.testdata'
+# 窗口一，在面板中设置图片或纯黑背景
+.\.venv\Scripts\python app.py
+# 窗口二，启动普通权限的测试代理
+.\.venv\Scripts\python app.py --agent --test-mode
+# 窗口三，打开模拟隐私窗口
 .\.venv\Scripts\python app.py --test-window --seconds 20
 ```
 
-## 文件说明
-
-- `app.py`：主程序（PySide6 + Win32 API）
-- `agent.py`：SYSTEM 守护代理（无 Qt，仅 ctypes + Pillow）
-- `assets\icon.ico`：应用图标
-- `build.ps1`：重新打包脚本
-- `dist\UU自定义屏保.exe`：可直接双击运行的成品
+模拟模式可验证活动状态、逐屏覆盖和暂停恢复。真实验收时，在被控端运行打包版并安装守护组件，从另一台设备建立 UU 会话，同时观察现场屏幕和远控画面。验证远端能看到桌面并可以点击，再在 UU 隐私屏保开启时暂停替换，确认现场回到 UU 原屏保。
