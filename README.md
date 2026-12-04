@@ -2,7 +2,9 @@
 
 在网易 UU 远程的 Windows 被控端运行。开启 UU 普通隐私屏保时，现场显示器可以显示自定义图片，远端通过支持 Windows 捕获排除的路径继续看到桌面。
 
-## 使用方法
+macOS 提供本机动态预览和静态素材导出。要在远控会话中有隐私保护，请把导出的 PNG 上传到 UU 原生隐私屏保。
+
+## Windows 使用方法
 
 1. 在被控端运行 `dist\UU自定义屏保.exe`。
 2. 在「默认」配置里选图、拖入素材或点「纯黑背景」。选一张 GIF 会循环播放。一次选择多张图片会按文件名轮播，间隔可设为 1–300 秒。同一次选入的 GIF 在幻灯片中使用第一帧。
@@ -23,6 +25,14 @@
 普通权限面板负责图片解码和尺寸归一化。每组最多导入 300 张幻灯片或 300 帧 GIF，画面会自动缩放以限制像素缓存体积。SYSTEM 代理读取经过尺寸、长度和校验和检查的固定像素格式。恢复记录、状态及日志保存在 `C:\Program Files\UU自定义屏保\runtime`。
 
 自动替换需要 Windows 10 2004 或更新版本，并依赖 DWM 和远控软件的捕获路径。UU 增强隐私模式可能在另一桌面运行。
+
+## macOS 预览版
+
+Mac 版支持拖入静态图片或 GIF、多图轮播、逐屏配置显示方式和 OLED 像素位移。点击预览画面或按 Esc 退出。选择「导出 UU 图片」会把当前屏幕配置的首帧保存为 PNG，可在网易 UU 的隐私屏保设置中上传。
+
+本机预览可能出现在录屏或 UU 远控画面中。远控时的隐私保护由 UU 的原生屏保提供。配置与缓存保存在 `~/Library/Application Support/UUPrivacyScreensaver`。
+
+在 Mac 上用 Python 3.12 运行 `bash build-macos.sh`，生成 `dist/UUCustomScreensaver.app` 和 `dist/UUCustomScreensaver-macOS.zip`。产物架构跟随实际运行脚本的 Python。也可以在自己的 GitHub 仓库里手动运行 **Build macOS preview**，分别构建 Apple Silicon 和 Intel 包。这两种构建入口生成的是用于测试的本地签名包，面向公众分发时还需进行 Developer ID 签名和公证。
 
 ## 源码与打包
 

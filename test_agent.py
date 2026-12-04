@@ -1,13 +1,16 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import agent
+if sys.platform == "win32":
+    import agent
 from playback import Playback, SHIFT_PERIOD_MS, image_rect
 from storage import clean_config, read_bitmap, read_json, save_bitmap, write_json
 
 
+@unittest.skipUnless(sys.platform == "win32", "The native guard runs on Windows")
 class GuardTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(dir=Path(__file__).parent)

@@ -2,8 +2,6 @@
 # -*- coding: utf-8 -*-
 """Settings panel and local preview for the UU privacy screensaver."""
 
-import ctypes
-import ctypes.wintypes as wt
 import base64
 import time
 import logging
@@ -14,12 +12,16 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from playback import Playback, image_rect
+from qt_displays import qt_display_ids
 from storage import (APP_ID, CONFIG_LIMIT, CONTENT_DEFAULTS, MAX_EDGE, MAX_FRAMES, MAX_PIXELS,
                      MAX_SEQUENCE_PIXELS, SHARED_DIR, clean_config, monitor_settings,
                      read_bitmap, read_json, save_bitmap, write_json)
 
+IS_WINDOWS = sys.platform == "win32"
+IS_MACOS = sys.platform == "darwin"
+
 # Dispatch background modes before importing Qt.
-if __name__ == "__main__":
+if __name__ == "__main__" and IS_WINDOWS:
     if "--launcher" in sys.argv:
         from agent import run_launcher
         sys.exit(run_launcher())
@@ -27,18 +29,21 @@ if __name__ == "__main__":
         from agent import run_agent
         sys.exit(run_agent(test_mode="--test-mode" in sys.argv))
 
-from agent import RUNTIME_DIR, TEST_WINDOW_CLASS, current_session, get_monitors
+if IS_WINDOWS:
+    import ctypes
+    import ctypes.wintypes as wt
 
-# ---------------------------------------------------------------- DPI 感知
-try:
-    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-except Exception:  # noqa: BLE001
+    from agent import RUNTIME_DIR, TEST_WINDOW_CLASS, current_session, get_monitors
+
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:  # noqa: BLE001
-        pass
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except (AttributeError, OSError):
+            pass
 
-from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QSaveFile, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -46,10 +51,12 @@ from PySide6.QtGui import (
     QIcon,
     QImage,
     QImageReader,
+    QKeySequence,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -75,10 +82,8 @@ APP_NAME = "UU 自定义屏保"
 VERSION = "1.3.0"
 
 _data_override = os.environ.get("UU_SCREENSAVER_DATA_DIR")
-CONFIG_DIR = (
-    Path(_data_override)
-    if _data_override
-    else SHARED_DIR
+CONFIG_DIR = Path(_data_override) if _data_override else (
+    Path.home() / "Library" / "Application Support" / APP_ID if IS_MACOS else SHARED_DIR
 )
 CONFIG_PATH = CONFIG_DIR / "config.json"
 LOG_PATH = CONFIG_DIR / "app.log"
@@ -155,63 +160,64 @@ IMAGE_FILTER = "图片 (" + " ".join("*" + suffix for suffix in IMAGE_SUFFIXES) 
 
 
 # ---------------------------------------------------------------- Win32 API
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+if IS_WINDOWS:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+    WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
 
-class WNDCLASSW(ctypes.Structure):
-    _fields_ = [
-        ("style", wt.UINT),
-        ("lpfnWndProc", WNDPROC),
-        ("cbClsExtra", ctypes.c_int),
-        ("cbWndExtra", ctypes.c_int),
-        ("hInstance", wt.HANDLE),
-        ("hIcon", wt.HANDLE),
-        ("hCursor", wt.HANDLE),
-        ("hbrBackground", wt.HANDLE),
-        ("lpszMenuName", wt.LPCWSTR),
-        ("lpszClassName", wt.LPCWSTR),
+    class WNDCLASSW(ctypes.Structure):
+        _fields_ = [
+            ("style", wt.UINT),
+            ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wt.HANDLE),
+            ("hIcon", wt.HANDLE),
+            ("hCursor", wt.HANDLE),
+            ("hbrBackground", wt.HANDLE),
+            ("lpszMenuName", wt.LPCWSTR),
+            ("lpszClassName", wt.LPCWSTR),
+        ]
+
+    HWND_TOPMOST = wt.HWND(-1)
+    SWP_NOSIZE = 0x0001
+    SWP_NOMOVE = 0x0002
+    SWP_NOACTIVATE = 0x0010
+    SWP_SHOWWINDOW = 0x0040
+
+    WDA_MONITOR = 0x1
+    WDA_EXCLUDEFROMCAPTURE = 0x11
+
+    MOD_ALT = 0x0001
+    MOD_CONTROL = 0x0002
+    MOD_NOREPEAT = 0x4000
+    WM_HOTKEY = 0x0312
+    VK_S = 0x53
+    HOTKEY_ID = 0xA11
+
+    user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+
+
+    user32.SetWindowPos.argtypes = [
+        wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint
     ]
-
-HWND_TOPMOST = wt.HWND(-1)
-SWP_NOSIZE = 0x0001
-SWP_NOMOVE = 0x0002
-SWP_NOACTIVATE = 0x0010
-SWP_SHOWWINDOW = 0x0040
-
-WDA_MONITOR = 0x1
-WDA_EXCLUDEFROMCAPTURE = 0x11
-
-MOD_ALT = 0x0001
-MOD_CONTROL = 0x0002
-MOD_NOREPEAT = 0x4000
-WM_HOTKEY = 0x0312
-VK_S = 0x53
-HOTKEY_ID = 0xA11
-
-user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-
-
-user32.SetWindowPos.argtypes = [
-    wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint
-]
-user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
-user32.CreateWindowExW.restype = wt.HWND
-user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
-user32.DefWindowProcW.restype = ctypes.c_ssize_t
-user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
-user32.RegisterClassW.restype = wt.ATOM
-user32.CreateWindowExW.argtypes = [
-    wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
-    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    wt.HWND, wt.HANDLE, wt.HANDLE, ctypes.c_void_p,
-]
-user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
-kernel32.GetModuleHandleW.restype = wt.HANDLE
-kernel32.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
-kernel32.CreateMutexW.restype = wt.HANDLE
+    user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
+    user32.CreateWindowExW.restype = wt.HWND
+    user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+    user32.RegisterClassW.restype = wt.ATOM
+    user32.CreateWindowExW.argtypes = [
+        wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wt.HWND, wt.HANDLE, wt.HANDLE, ctypes.c_void_p,
+    ]
+    user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+    kernel32.GetModuleHandleW.restype = wt.HANDLE
+    kernel32.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
+    kernel32.CreateMutexW.restype = wt.HANDLE
 
 _FAKE_WNDPROC = None
 _NO_CAPTURE_EXCLUDE = os.environ.get("UU_OVERLAY_NO_CAPTURE_EXCLUDE") == "1"
@@ -357,7 +363,7 @@ def installed_uu_version():
 def load_config():
     try:
         legacy = LEGACY_DIR / "config.json"
-        source = legacy if not _data_override and not CONFIG_PATH.exists() and legacy.exists() else CONFIG_PATH
+        source = legacy if IS_WINDOWS and not _data_override and not CONFIG_PATH.exists() and legacy.exists() else CONFIG_PATH
         cfg = clean_config(read_json(source, limit=CONFIG_LIMIT))
         if cfg["image"] and not cfg["asset"]:
             try:
@@ -431,9 +437,14 @@ class OverlayWindow(QWidget):
         self.frame_key = (playback.assets[0], (0, 0))
         self._affinity_ok: bool | None = None
         self._click_cb = None
+        if IS_MACOS:
+            self.setAttribute(Qt.WA_MacAlwaysShowToolWindow, True)
+            self.escape = QShortcut(QKeySequence(Qt.Key_Escape), self)
 
     def set_click_handler(self, callback) -> None:
         self._click_cb = callback
+        if IS_MACOS and callback is not None:
+            self.escape.activated.connect(callback)
 
     def set_clickable(self, on: bool) -> None:
         """预览时允许点击窗口退出，平时保持鼠标穿透。"""
@@ -446,12 +457,18 @@ class OverlayWindow(QWidget):
         super().mousePressEvent(event)
 
     def show_on_screen(self, screen) -> None:
+        if IS_MACOS:
+            self.winId()
+            self.windowHandle().setScreen(screen)
         self.setGeometry(screen.geometry())
         self.show()
-        hwnd = int(self.winId())
-        self._affinity_ok = exclude_from_capture(hwnd)
-        raise_topmost(hwnd)
+        if IS_WINDOWS:
+            hwnd = int(self.winId())
+            self._affinity_ok = exclude_from_capture(hwnd)
+            raise_topmost(hwnd)
         self.raise_()
+        if IS_MACOS and self._click_cb:
+            self.activateWindow()
 
     def advance(self, elapsed_ms):
         asset, offset, delay = self.playback.sample(elapsed_ms)
@@ -513,14 +530,20 @@ class OverlayManager(QObject):
         self.windows.clear()
         if not self.visible:
             return
-        try:
-            by_position = {monitor.rect[:2]: monitor.name for monitor in get_monitors()}
-        except RuntimeError:
-            by_position = {}
+        screens = QGuiApplication.screens()
+        if IS_WINDOWS:
+            try:
+                by_position = {monitor.rect[:2]: monitor.name for monitor in get_monitors()}
+            except RuntimeError:
+                by_position = {}
+            displays = []
+            for screen in screens:
+                origin = screen.geometry().topLeft()
+                displays.append((screen, by_position.get((origin.x(), origin.y()), ""), ""))
+        else:
+            displays = qt_display_ids(screens)
         pixmaps = {}
-        for screen in QGuiApplication.screens():
-            origin = screen.geometry().topLeft()
-            monitor = by_position.get((origin.x(), origin.y()), "")
+        for screen, monitor, _ in displays:
             if self.target and self.target != monitor:
                 continue
             entry = monitor_settings(self.cfg, monitor)
@@ -748,7 +771,7 @@ class MainWindow(QWidget):
         self.previewing = False
         self.manual_on = False
         self.quitting = False
-        self.uu_version = installed_uu_version()
+        self.uu_version = installed_uu_version() if IS_WINDOWS else ""
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(make_app_icon())
@@ -773,9 +796,10 @@ class MainWindow(QWidget):
         app = QGuiApplication.instance()
         app.screenAdded.connect(self._load_monitors)
         app.screenRemoved.connect(self._load_monitors)
-        self.status_timer = QTimer(self)
-        self.status_timer.timeout.connect(self._refresh_status)
-        self.status_timer.start(1000)
+        if IS_WINDOWS:
+            self.status_timer = QTimer(self)
+            self.status_timer.timeout.connect(self._refresh_status)
+            self.status_timer.start(1000)
 
     # ------------------------------ UI
     def _build_ui(self) -> None:
@@ -829,7 +853,7 @@ class MainWindow(QWidget):
         self.image_hint = QLabel("建议使用 1920×1080 以上的横图，显示效果最佳")
         self.image_hint.setObjectName("Hint")
         left_layout.addWidget(self.image_hint)
-        self.cover_box = QCheckBox("屏保开启时覆盖此屏")
+        self.cover_box = QCheckBox("屏保开启时覆盖此屏" if IS_WINDOWS else "预览时覆盖此屏")
         self.cover_box.toggled.connect(lambda covered: self._set_selection(covered=covered))
         left_layout.addWidget(self.cover_box)
         body.addWidget(left, 3)
@@ -882,32 +906,33 @@ class MainWindow(QWidget):
         fit_layout.addWidget(self.interval_row)
         right_box.addWidget(fit_card)
 
-        switch_card = SectionCard()
-        switch_layout = QVBoxLayout(switch_card)
-        switch_layout.setContentsMargins(16, 14, 16, 14)
-        switch_layout.setSpacing(12)
+        if IS_WINDOWS:
+            switch_card = SectionCard()
+            switch_layout = QVBoxLayout(switch_card)
+            switch_layout.setContentsMargins(16, 14, 16, 14)
+            switch_layout.setSpacing(12)
 
-        self.enable_box = ToggleSwitch("自动替换隐私屏保")
-        self.enable_box.toggled.connect(self.set_enabled)
-        switch_layout.addWidget(self.enable_box)
+            self.enable_box = ToggleSwitch("自动替换隐私屏保")
+            self.enable_box.toggled.connect(self.set_enabled)
+            switch_layout.addWidget(self.enable_box)
 
-        self.autostart_box = ToggleSwitch("开机自动启动")
-        self.autostart_box.toggled.connect(self.set_auto_start)
-        switch_layout.addWidget(self.autostart_box)
+            self.autostart_box = ToggleSwitch("开机自动启动")
+            self.autostart_box.toggled.connect(self.set_auto_start)
+            switch_layout.addWidget(self.autostart_box)
 
-        service_row = QHBoxLayout()
-        service_row.setSpacing(8)
-        self.service_label = QLabel("守护组件：检查中…")
-        self.service_label.setObjectName("Hint")
-        service_row.addWidget(self.service_label)
-        service_row.addStretch(1)
-        self.service_btn = QPushButton("安装")
-        self.service_btn.setObjectName("Mini")
-        self.service_btn.setCursor(Qt.PointingHandCursor)
-        self.service_btn.clicked.connect(self.toggle_service)
-        service_row.addWidget(self.service_btn)
-        switch_layout.addLayout(service_row)
-        right_box.addWidget(switch_card)
+            service_row = QHBoxLayout()
+            service_row.setSpacing(8)
+            self.service_label = QLabel("守护组件：检查中…")
+            self.service_label.setObjectName("Hint")
+            service_row.addWidget(self.service_label)
+            service_row.addStretch(1)
+            self.service_btn = QPushButton("安装")
+            self.service_btn.setObjectName("Mini")
+            self.service_btn.setCursor(Qt.PointingHandCursor)
+            self.service_btn.clicked.connect(self.toggle_service)
+            service_row.addWidget(self.service_btn)
+            switch_layout.addLayout(service_row)
+            right_box.addWidget(switch_card)
 
         tip_card = SectionCard()
         tip_layout = QVBoxLayout(tip_card)
@@ -920,6 +945,9 @@ class MainWindow(QWidget):
             "在被控端安装守护组件。\n"
             "选择一块显示器可以单独选图和预览。\n"
             "Ctrl+Alt+S 手动显示或隐藏。"
+            if IS_WINDOWS else
+            "本机预览可能出现在录屏或远控画面中。\n"
+            "导出静态图片后，可在 UU 隐私屏保中上传。"
         )
         tip.setObjectName("Hint")
         tip.setWordWrap(True)
@@ -948,6 +976,12 @@ class MainWindow(QWidget):
         self.pick_btn.setObjectName("Primary")
         self.pick_btn.setCursor(Qt.PointingHandCursor)
         self.pick_btn.clicked.connect(self.choose_image)
+        if IS_MACOS:
+            self.export_btn = QPushButton("导出 UU 图片")
+            self.export_btn.setObjectName("Secondary")
+            self.export_btn.setToolTip("将当前配置的首帧保存为 PNG")
+            self.export_btn.clicked.connect(self.export_uu_image)
+            footer.addWidget(self.export_btn)
         footer.addWidget(self.black_btn)
         footer.addWidget(self.preview_btn)
         footer.addWidget(self.pick_btn)
@@ -963,13 +997,14 @@ class MainWindow(QWidget):
         act_show.triggered.connect(self.show_panel)
         act_preview = QAction("预览（点屏幕退出）", self)
         act_preview.triggered.connect(self.preview)
-        act_toggle = QAction("暂停 / 启用替换", self)
-        act_toggle.triggered.connect(self.toggle_enabled)
         act_quit = QAction("退出", self)
         act_quit.triggered.connect(self.quit_app)
         menu.addAction(act_show)
         menu.addAction(act_preview)
-        menu.addAction(act_toggle)
+        if IS_WINDOWS:
+            act_toggle = QAction("暂停 / 启用替换", self)
+            act_toggle.triggered.connect(self.toggle_enabled)
+            menu.addAction(act_toggle)
         menu.addSeparator()
         menu.addAction(act_quit)
         tray.setContextMenu(menu)
@@ -983,30 +1018,39 @@ class MainWindow(QWidget):
 
     def _load_into_ui(self):
         self._load_monitors()
-        self.enable_box.blockSignals(True)
-        self.enable_box.setChecked(self.cfg["enabled"])
-        self.enable_box.blockSignals(False)
-        self.autostart_box.blockSignals(True)
-        self.autostart_box.setChecked(auto_start_enabled())
-        self.autostart_box.blockSignals(False)
-        runtime = CONFIG_DIR / "runtime" if _data_override else RUNTIME_DIR
-        self.status_path = runtime / f"status-{current_session()}.json"
-        self.refresh_service_status()
+        if IS_WINDOWS:
+            self.enable_box.blockSignals(True)
+            self.enable_box.setChecked(self.cfg["enabled"])
+            self.enable_box.blockSignals(False)
+            self.autostart_box.blockSignals(True)
+            self.autostart_box.setChecked(auto_start_enabled())
+            self.autostart_box.blockSignals(False)
+            runtime = CONFIG_DIR / "runtime" if _data_override else RUNTIME_DIR
+            self.status_path = runtime / f"status-{current_session()}.json"
+            self.refresh_service_status()
         self._refresh_status()
 
     def _load_monitors(self, _screen=None):
         selected = self.monitor_selector.currentData()
-        try:
-            monitors = get_monitors()
-        except RuntimeError:
-            monitors = []
+        entries = []
+        if IS_WINDOWS:
+            try:
+                for monitor in get_monitors():
+                    left, top, right, bottom = monitor.rect
+                    name = monitor.name.rsplit("\\", 1)[-1]
+                    entries.append((f"{name}  {right - left} × {bottom - top}", monitor.name))
+            except RuntimeError:
+                pass
+        else:
+            for screen, key, label in qt_display_ids(QGuiApplication.screens()):
+                dpr = screen.devicePixelRatio()
+                size = screen.size()
+                entries.append((f"{label}  {round(size.width() * dpr)} × {round(size.height() * dpr)}", key))
         self.monitor_selector.blockSignals(True)
         self.monitor_selector.clear()
         self.monitor_selector.addItem("默认 · 所有未单独设置的屏幕", "")
-        for monitor in monitors:
-            left, top, right, bottom = monitor.rect
-            name = monitor.name.rsplit("\\", 1)[-1]
-            self.monitor_selector.addItem(f"{name}  {right - left} × {bottom - top}", monitor.name)
+        for label, key in entries:
+            self.monitor_selector.addItem(label, key)
         self.monitor_selector.setCurrentIndex(max(0, self.monitor_selector.findData(selected)))
         self.monitor_selector.blockSignals(False)
         self._load_image_selection()
@@ -1028,8 +1072,10 @@ class MainWindow(QWidget):
             setter(value)
             widget.blockSignals(False)
         self.interval_row.setVisible(entry["source"] == "slideshow")
+        if IS_MACOS:
+            self.export_btn.setEnabled(self.drop_area.has_image())
         if not entry["covered"]:
-            hint = "其他屏幕替换时，现场可以看到此屏桌面"
+            hint = "其他屏幕替换时，现场可以看到此屏桌面" if IS_WINDOWS else "预览会跳过此屏"
         elif entry["source"] == "gif":
             hint = f"GIF · {len(entry['frames'])} 帧"
         elif entry["source"] == "slideshow":
@@ -1088,6 +1134,25 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, APP_NAME, str(exc))
             return
         self._set_selection(**media)
+
+    def export_uu_image(self):
+        entry = monitor_settings(self.cfg, self.monitor_selector.currentData() or "")
+        pixmap = cached_pixmap(entry["asset"])
+        if pixmap.isNull():
+            QMessageBox.warning(self, APP_NAME, "找不到可以导出的图片，请重新选择素材。")
+            return
+        target, _ = QFileDialog.getSaveFileName(
+            self, "导出 UU 静态屏保", str(Path.home() / "UU-privacy-screen.png"), "PNG (*.png)"
+        )
+        if not target:
+            return
+        if not target.lower().endswith(".png"):
+            target += ".png"
+        output = QSaveFile(target)
+        if not output.open(QSaveFile.OpenModeFlag.WriteOnly) or not pixmap.save(output, "PNG") or not output.commit():
+            QMessageBox.warning(self, APP_NAME, "PNG 保存失败，请检查目标路径。")
+            return
+        self.footer_hint.setText("PNG 已导出，可在 UU 隐私屏保中上传")
 
     def set_fit(self, key):
         self._set_selection(fit=key)
@@ -1154,6 +1219,8 @@ class MainWindow(QWidget):
             style, label = "preview", "预览中（点击屏幕退出）"
         elif self.manual_on:
             style, label = "preview", "手动显示中"
+        elif IS_MACOS:
+            style, label = "idle", "本机预览"
         else:
             try:
                 status = read_json(self.status_path)
@@ -1237,6 +1304,8 @@ class MainWindow(QWidget):
     # ------------------------------ 窗口 / 托盘
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        if not IS_WINDOWS:
+            return
         try:
             hwnd = int(self.winId())
             value = ctypes.c_int(1)
@@ -1269,7 +1338,7 @@ class MainWindow(QWidget):
             return
         event.ignore()
         self.hide()
-        if not getattr(self, "_tray_notified", False):
+        if IS_WINDOWS and not getattr(self, "_tray_notified", False):
             self._tray_notified = True
             self.tray.showMessage(
                 APP_NAME,
@@ -1279,6 +1348,8 @@ class MainWindow(QWidget):
             )
 
     def nativeEvent(self, event_type, message):  # noqa: N802
+        if not IS_WINDOWS:
+            return super().nativeEvent(event_type, message)
         try:
             msg = wt.MSG.from_address(int(message))
             if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
@@ -1392,12 +1463,16 @@ def run_fake_privacy_window(seconds: int = 20) -> int:
 
 # ---------------------------------------------------------------- 入口
 def main() -> int:
+    if not (IS_WINDOWS or IS_MACOS):
+        raise SystemExit("This app supports Windows and macOS.")
+    if IS_MACOS and any(arg in sys.argv for arg in ("--agent", "--launcher", "--test-window")):
+        raise SystemExit("These modes require the Windows guard.")
     setup_logging()
 
     argv = sys.argv[1:]
     silent = "--silent" in argv
 
-    if "--test-window" in argv:
+    if IS_WINDOWS and "--test-window" in argv:
         seconds = 20
         for i, arg in enumerate(argv):
             if arg == "--seconds" and i + 1 < len(argv):
@@ -1407,9 +1482,10 @@ def main() -> int:
                     pass
         return run_fake_privacy_window(seconds)
 
-    kernel32.CreateMutexW(None, False, f"{APP_ID}_SingleInstance")
-    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-        return 0
+    if IS_WINDOWS:
+        kernel32.CreateMutexW(None, False, f"{APP_ID}_SingleInstance")
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            return 0
 
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
@@ -1424,14 +1500,15 @@ def main() -> int:
     if not silent:
         window.show()
 
-    # 全局快捷键 Ctrl+Alt+S：手动显示 / 隐藏
-    hwnd = int(window.winId())
-    if user32.RegisterHotKey(
-        wt.HWND(hwnd), HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_S
-    ):
-        log.info("已注册快捷键 Ctrl+Alt+S")
-    else:
-        log.warning("快捷键注册失败")
+    if IS_WINDOWS:
+        # 全局快捷键 Ctrl+Alt+S：手动显示 / 隐藏
+        hwnd = int(window.winId())
+        if user32.RegisterHotKey(
+            wt.HWND(hwnd), HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_S
+        ):
+            log.info("已注册快捷键 Ctrl+Alt+S")
+        else:
+            log.warning("快捷键注册失败")
 
     log.info("启动完成 silent=%s", silent)
     return app.exec()
