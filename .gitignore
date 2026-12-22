@@ -2,8 +2,13 @@
 __pycache__/
 build/
 dist/
+dist-build/
+dist-dir/
+build-dir/
+build-installer/
 *.spec
 !package.spec
+!package-dir.spec
 !macos.spec
 .screenshots/
 *.log

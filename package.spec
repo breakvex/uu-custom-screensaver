@@ -1,7 +1,9 @@
 # -*- mode: python; coding: utf-8 -*-
 
 from pathlib import PureWindowsPath
+import os
 import re
+import sys
 
 analysis = Analysis(['app.py'], excludes=['PySide6.QtNetwork'])
 binary_names = {PureWindowsPath(entry[0]).name.lower() for entry in analysis.binaries}
@@ -33,6 +35,35 @@ def keep_file(entry):
 
 analysis.binaries = [entry for entry in analysis.binaries if keep_file(entry)]
 analysis.datas = [entry for entry in analysis.datas if keep_file(entry)]
+
+
+def runtime_libraries():
+    """conda 版 Python 的扩展模块依赖 Library\\bin 里的运行库，PyInstaller 的搜索路径里没有这些文件。
+
+    缺 ffi.dll 会让 `import ctypes` 直接失败（窗口里显示 "DLL load failed while importing
+    _ctypes"），缺 libcrypto 会让 hashlib 失败，所以按名字显式补进包里。
+    """
+    wanted = (
+        "ffi.dll", "libcrypto-3-x64.dll", "libssl-3-x64.dll", "liblzma.dll",
+        "libmpdec-4.dll", "libbz2.dll", "zstd.dll",
+        # PySide6 6.12 的 Qt6Core.dll 直接依赖 icuuc.dll，wheel 里没有带，
+        # 只有 conda 的 Library\bin 才有，缺了就会报“no Qt platform plugin could be initialized”。
+        "icuuc.dll", "icudt78.dll",
+    )
+    roots = []
+    for base in {sys.base_prefix, sys.prefix}:
+        roots += [os.path.join(base, "Library", "bin"), os.path.join(base, "DLLs"), base]
+    found = []
+    for name in wanted:
+        for root in roots:
+            path = os.path.join(root, name)
+            if os.path.isfile(path):
+                found.append((name, path, "BINARY"))
+                break
+    return found
+
+
+analysis.binaries += runtime_libraries()
 
 exe = EXE(
     PYZ(analysis.pure), analysis.scripts, analysis.binaries, analysis.datas,
